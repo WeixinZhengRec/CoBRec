@@ -1,0 +1,16 @@
+# Best points per metric
+valid	HIT@10	best_epoch=133	best_value=0.008000
+valid	HIT@20	best_epoch=192	best_value=0.013300
+valid	HIT@5	best_epoch=153	best_value=0.004800
+valid	NDCG@10	best_epoch=151	best_value=0.003900
+valid	NDCG@20	best_epoch=153	best_value=0.004800
+valid	NDCG@5	best_epoch=151	best_value=0.002900
+loss	rec_avg_loss	best_epoch=193	best_value=1.184700
+loss	joint_avg_loss	best_epoch=193	best_value=1.271400
+loss	cl_avg_loss	best_epoch=190	best_value=0.865400
+loss	cl_pair_0_loss	best_epoch=190	best_value=0.865400
+
+# Parsed epochs counts
+valid_epochs=194
+test_epochs=0
+loss_epochs=194

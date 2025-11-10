@@ -56,7 +56,7 @@ class Trainer:
         user_seq, _, _, _ = get_user_seqs(self.args.data_file)
         self.args.online_similarity_model.update_embedding_matrix(item_embeddings)
         # training data for node classification
-        train_dataset = RecWithContrastiveLearningDataset(self.args, user_seq, 
+        train_dataset = RecWithContrastiveLearningDataset(self.args, user_seq, test_neg_items=self.train_dataloader.dataset.test_neg_items,
                                         data_type='train', similarity_model_type='hybrid')
         train_sampler = RandomSampler(train_dataset)
         train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=self.args.batch_size)
@@ -133,6 +133,12 @@ class Trainer:
             - torch.log(torch.sigmoid(pos_logits) + 1e-24) * istarget -
             torch.log(1 - torch.sigmoid(neg_logits) + 1e-24) * istarget
         ) / torch.sum(istarget)
+        # create boolean mask on the same device to select valid positions
+        # mask = (pos_ids > 0).view(-1)
+        # pos_labels = torch.ones_like(pos_logits)
+        # neg_labels = torch.zeros_like(neg_logits)
+        # loss = torch.nn.BCEWithLogitsLoss()(pos_logits[mask], pos_labels[mask])
+        # loss += torch.nn.BCEWithLogitsLoss()(neg_logits[mask], neg_labels[mask])
 
         return loss
 
@@ -173,8 +179,12 @@ class CoSeRecTrainer(Trainer):
         cl_batch = torch.cat(inputs, dim=0)
         cl_batch = cl_batch.to(self.device)
         cl_sequence_output = self.model.transformer_encoder(cl_batch)
+        # 在序列推荐中，通常只取最后一个 item 的表示（或使用 pooling），而不是 flatten 整个序列。取掩码平均？
+        mask = (cl_batch > 0).unsqueeze(-1).float()  # [512, 50, 1]
+        cl_sequence_output = (cl_sequence_output * mask).sum(1)/mask.sum(1).clamp(min=1) # BUG
         # cf_sequence_output = cf_sequence_output[:, -1, :]
         cl_sequence_flatten = cl_sequence_output.view(cl_batch.shape[0], -1)
+        # 在对比学习中（如 SimCLR），通常会在表示后加一个非线性投影头（MLP）再计算对比损失，以避免表示空间被任务主目标破坏。
         # cf_output = self.projection(cf_sequence_flatten)
         batch_size = cl_batch.shape[0]//2
         cl_output_slice = torch.split(cl_sequence_flatten, batch_size)
@@ -223,6 +233,7 @@ class CoSeRecTrainer(Trainer):
                     joint_loss += self.args.cf_weight * cl_loss
                 self.optim.zero_grad()
                 joint_loss.backward()
+                # rec_loss.backward()
                 self.optim.step()
 
                 rec_avg_loss += rec_loss.item()
@@ -293,7 +304,7 @@ class CoSeRecTrainer(Trainer):
                     # 0. batch_data will be sent into the device(GPU or cpu)
                     batch = tuple(t.to(self.device) for t in batch)
                     user_ids, input_ids, target_pos, target_neg, answers, sample_negs = batch
-                    recommend_output = self.model.finetune(input_ids)
+                    recommend_output = self.model.transformer_encoder(input_ids)
                     test_neg_items = torch.cat((answers, sample_negs), -1)
                     recommend_output = recommend_output[:, -1, :]
 

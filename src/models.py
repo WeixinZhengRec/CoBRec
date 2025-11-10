@@ -2,15 +2,26 @@
 import  math
 import os
 import pickle
+from types import SimpleNamespace
 from tqdm import tqdm
 import random
 import copy
 
 import torch
 import torch.nn as nn
-import gensim
 
 from modules import Encoder, LayerNorm
+from utils import parse_item_token
+
+try:
+    import gensim  # type: ignore
+except ImportError:  # optional dependency
+    gensim = None
+
+try:
+    import light_gcn  # type: ignore
+except ImportError:  # optional dependency
+    light_gcn = None
 
 class SASRecModel(nn.Module):
     def __init__(self, args):
@@ -64,7 +75,7 @@ class SASRecModel(nn.Module):
                                                 extended_attention_mask,
                                                 output_all_encoded_layers=True)
 
-        sequence_output = item_encoded_layers[-1]
+        sequence_output = item_encoded_layers[-1] # 奇怪，因为output_all_encoded_layers是True所以-1是取最后一层的所有item（但是有的没有意义）
         return sequence_output
 
     def init_weights(self, module):
@@ -73,6 +84,73 @@ class SASRecModel(nn.Module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
             # Slightly different from the TF version which uses truncated_normal for initialization
             # cf https://github.com/pytorch/pytorch/pull/5617
+            module.weight.data.normal_(mean=0.0, std=self.args.initializer_range)
+        elif isinstance(module, LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(1.0)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            module.bias.data.zero_()
+
+
+class ItemAdjustmentModel(nn.Module):
+    """Transformer-based refiner that reconstructs original items for noisy inputs."""
+
+    # def __init__(self, args):
+    def __init__(self, item_size, hidden_size, num_hidden_layers,
+                 num_attention_heads, hidden_act, attention_probs_dropout_prob,
+                 hidden_dropout_prob, initializer_range, max_seq_length,
+                 cuda_condition):
+        super(ItemAdjustmentModel, self).__init__()
+        args_dict = {'item_size': item_size,
+                'hidden_size': hidden_size,
+                'num_hidden_layers': num_hidden_layers,
+                'num_attention_heads': num_attention_heads,
+                'hidden_act': hidden_act,
+                'attention_probs_dropout_prob': attention_probs_dropout_prob,
+                'hidden_dropout_prob': hidden_dropout_prob,
+                'initializer_range': initializer_range,
+                'max_seq_length': max_seq_length,
+                'cuda_condition': cuda_condition}
+        args = SimpleNamespace(**args_dict)
+        self.args = args
+        self.item_embeddings = nn.Embedding(args.item_size, args.hidden_size, padding_idx=0)
+        self.position_embeddings = nn.Embedding(args.max_seq_length, args.hidden_size)
+        # self.time_embeddings = nn.Embedding(args.max_seq_length + 2, args.hidden_size, padding_idx=0)
+        self.encoder = Encoder(args)
+        self.LayerNorm = LayerNorm(args.hidden_size, eps=1e-12)
+        self.dropout = nn.Dropout(args.hidden_dropout_prob)
+        self.output_bias = nn.Parameter(torch.zeros(args.item_size))
+
+        self.apply(self.init_weights)
+
+    def forward(self, input_ids: torch.Tensor, time_ids: torch.Tensor) -> torch.Tensor:
+        attention_mask = (input_ids > 0).long()
+        extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2).float()
+        extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
+
+        seq_length = input_ids.size(1)
+        position_ids = torch.arange(seq_length, dtype=torch.long, device=input_ids.device)
+        position_ids = position_ids.unsqueeze(0).expand_as(input_ids)
+
+        item_emb = self.item_embeddings(input_ids)
+        position_emb = self.position_embeddings(position_ids)
+        # capped_time_ids = time_ids.clamp(min=0, max=self.time_embeddings.num_embeddings - 1)
+        # time_emb = self.time_embeddings(capped_time_ids)
+
+        # embeddings = item_emb + position_emb + time_emb
+        embeddings = item_emb + position_emb
+        embeddings = self.LayerNorm(embeddings)
+        embeddings = self.dropout(embeddings)
+
+        encoded_layers = self.encoder(embeddings, extended_attention_mask, output_all_encoded_layers=True)
+        sequence_output = encoded_layers[-1]
+        return sequence_output
+
+    def get_logits(self, sequence_output: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(sequence_output, self.item_embeddings.weight.transpose(0, 1)) + self.output_bias
+
+    def init_weights(self, module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
             module.weight.data.normal_(mean=0.0, std=self.args.initializer_range)
         elif isinstance(module, LayerNorm):
             module.bias.data.zero_()
@@ -179,10 +257,11 @@ class OfflineItemSimilarity:
         for line in open(data_file).readlines():
             userid, items = line.strip().split(' ', 1)
             # only use training data
-            items = items.split(' ')[:-3]
-            train_data_list.append(items)
-            train_data_set_list += items
-            for itemid in items:
+            tokens = [token for token in items.split(' ')[:-3] if token]
+            parsed_items = [str(parse_item_token(token)[0]) for token in tokens]
+            train_data_list.append(parsed_items)
+            train_data_set_list += parsed_items
+            for itemid in parsed_items:
                 train_data.append((userid,itemid,int(1)))
         return train_data_list, set(train_data_set_list), self._convert_data_to_dict(train_data)
 
@@ -230,6 +309,8 @@ class OfflineItemSimilarity:
             self._save_dict(self.itemSimBest, save_path=save_path)
         elif self.model_name == 'Item2Vec':
             # details here: https://github.com/RaRe-Technologies/gensim/blob/develop/gensim/models/word2vec.py
+            if gensim is None:
+                raise ImportError("gensim is required for Item2Vec similarity. Please install gensim.")
             print("Step 1: train item2vec model")
             item2vec_model = gensim.models.Word2Vec(sentences=self.train_data_list,
                                         vector_size=20, window=5, min_count=0, 
@@ -249,6 +330,8 @@ class OfflineItemSimilarity:
         elif self.model_name == 'LightGCN':
             # train a item embedding from lightGCN model, and then convert to sim dict
             print("generating similarity model..")
+            if light_gcn is None:
+                raise ImportError("light_gcn is required for LightGCN similarity. Please install the dependency.")
             itemSimBest = light_gcn.generate_similarity_from_light_gcn(self.dataset_name)
             print("LightGCN based model saved to: ", save_path)
             self._save_dict(itemSimBest, save_path=save_path)

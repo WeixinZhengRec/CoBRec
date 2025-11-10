@@ -11,8 +11,8 @@ from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 from datasets import RecWithContrastiveLearningDataset
 
 from trainers import CoSeRecTrainer
-from models import SASRecModel, OfflineItemSimilarity, OnlineItemSimilarity
-from utils import EarlyStopping, get_user_seqs, get_item2attribute_json, check_path, set_seed
+from models import SASRecModel, OfflineItemSimilarity, OnlineItemSimilarity, ItemAdjustmentModel
+from utils import EarlyStopping, get_user_seqs, get_item2attribute_json, check_path, set_seed, generate_test_neg_items
 
 def show_args_info(args):
     print(f"--------------------Configure Info:------------")
@@ -28,6 +28,9 @@ def main():
     parser.add_argument('--do_eval', action='store_true')
     parser.add_argument('--model_idx', default=0, type=int, help="model idenfier 10, 20, 30...")
     parser.add_argument("--gpu_id", type=str, default="0", help="gpu_id")
+    parser.add_argument('--full_sort', action='store_true',
+                        help='Use full-item ranking for evaluation instead of sampled negatives.')
+    parser.add_argument("--num_test_negatives", type=int, default=100, help="number of negative samples for evaluation")
 
     #data augmentation args
     parser.add_argument('--noise_ratio', default=0.0, type=float, \
@@ -54,6 +57,8 @@ def main():
     parser.add_argument('--augment_type_for_short', default='SIM', type=str, \
                         help="data augmentation types for short sequences. Chosen from: \
                         SI, SIM, SIR, SIC, SIMR, SIMC, SIRC, SIMRC.")
+    parser.add_argument('--use_item_adjustment', action='store_true', \
+                        help="Load ItemAdjustmentModel to refine noise tokens during insert/substitute augmentations.")
     parser.add_argument("--tao", type=float, default=0.2, help="crop ratio for crop operator")
     parser.add_argument("--gamma", type=float, default=0.7, help="mask ratio for mask operator")
     parser.add_argument("--beta", type=float, default=0.2, help="reorder ratio for reorder operator") 
@@ -99,6 +104,8 @@ def main():
     parser.add_argument("--adam_beta2", type=float, default=0.999, help="adam second beta value")
 
     args = parser.parse_args()
+    if args.use_item_adjustment:
+        args.similarity_model_name = 'Bert4Rec'
 
     set_seed(args.seed)
     check_path(args.output_dir)
@@ -113,6 +120,10 @@ def main():
 
     args.item_size = max_item + 2
     args.mask_id = max_item + 1
+
+    test_neg_items = None
+    if not args.full_sort:
+        test_neg_items = generate_test_neg_items(user_seq, args.item_size, args.num_test_negatives)
 
     # save model args
     args_str = f'{args.model_name}-{args.data_name}-{args.model_idx}'
@@ -134,11 +145,27 @@ def main():
     args.similarity_model_path = os.path.join(args.data_dir,\
                             args.data_name+'_'+args.similarity_model_name+'_similarity.pkl')
 
-    offline_similarity_model = OfflineItemSimilarity(data_file=args.data_file,
-                            similarity_path=args.similarity_model_path,
-                            model_name=args.similarity_model_name,
-                            dataset_name=args.data_name)
-    args.offline_similarity_model = offline_similarity_model
+    args.item_adjustment_model = None
+    args.offline_similarity_model = None
+    if args.use_item_adjustment:
+        adjustment_checkpoint = os.path.join(args.output_dir, f'ItemAdjust-{args_str}.pt')
+        if os.path.exists(adjustment_checkpoint):
+            adjustment_model = ItemAdjustmentModel(args.item_size,64,2,2,'gelu',0.5,0.5,0.02,args.max_seq_length, args.cuda_condition)
+            state_dict = torch.load(adjustment_checkpoint, map_location='cpu')
+            adjustment_model.load_state_dict(state_dict)
+            target_device = torch.device('cuda' if args.cuda_condition else 'cpu')
+            adjustment_model.to(target_device)
+            adjustment_model.eval()
+            args.item_adjustment_model = adjustment_model
+            print(f'Loaded ItemAdjustmentModel from {adjustment_checkpoint}')
+        else:
+            print(f'Item adjustment checkpoint not found at {adjustment_checkpoint}. Proceeding without adjustment model.')
+    else:
+        offline_similarity_model = OfflineItemSimilarity(data_file=args.data_file,
+                                similarity_path=args.similarity_model_path,
+                                model_name=args.similarity_model_name,
+                                dataset_name=args.data_name)
+        args.offline_similarity_model = offline_similarity_model
 
     # -----------   online based on shared item embedding for item similarity --------- #
     online_similarity_model = OnlineItemSimilarity(item_size=args.item_size)
@@ -151,11 +178,11 @@ def main():
     train_sampler = RandomSampler(train_dataset)
     train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.batch_size)
 
-    eval_dataset = RecWithContrastiveLearningDataset(args, user_seq, data_type='valid')
+    eval_dataset = RecWithContrastiveLearningDataset(args, user_seq, test_neg_items=test_neg_items, data_type='valid')
     eval_sampler = SequentialSampler(eval_dataset)
     eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.batch_size)
 
-    test_dataset = RecWithContrastiveLearningDataset(args, user_seq, data_type='test')
+    test_dataset = RecWithContrastiveLearningDataset(args, user_seq, test_neg_items=test_neg_items, data_type='test')
     test_sampler = SequentialSampler(test_dataset)
     test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.batch_size)
 
@@ -170,7 +197,7 @@ def main():
         trainer.args.train_matrix = test_rating_matrix
         trainer.load(args.checkpoint_path)
         print(f'Load model from {args.checkpoint_path} for test!')
-        scores, result_info = trainer.test(0, full_sort=True)
+        scores, result_info = trainer.test(0, full_sort=args.full_sort)
 
     else:
         print(f'Train CoSeRec')
@@ -178,7 +205,7 @@ def main():
         for epoch in range(args.epochs):
             trainer.train(epoch)
             # evaluate on NDCG@20
-            scores, _ = trainer.valid(epoch, full_sort=True)
+            scores, _ = trainer.valid(epoch, full_sort=args.full_sort)
             early_stopping(np.array(scores[-1:]), trainer.model)
             if early_stopping.early_stop:
                 print("Early stopping")
@@ -187,7 +214,7 @@ def main():
         print('---------------Change to test_rating_matrix!-------------------')
         # load the best model
         trainer.model.load_state_dict(torch.load(args.checkpoint_path))
-        scores, result_info = trainer.test(0, full_sort=True)
+        scores, result_info = trainer.test(0, full_sort=args.full_sort)
 
     print(args_str)
     print(result_info)

@@ -2,6 +2,8 @@ import  math
 import os
 import pickle
 
+from utils import parse_item_token
+
 class ItemCFBasedSimilarity:
     def __init__(self,data_file=None, similarity_path=None, model_type='ItemCF'):
         self.similarity_path = similarity_path
@@ -34,8 +36,9 @@ class ItemCFBasedSimilarity:
         for line in open(data_file).readlines():
             userid, items = line.strip().split(' ', 1)
             # only use training data
-            items = items.split(' ')[:-3]
-            for itemid in items:
+            tokens = [token for token in items.split(' ')[:-3] if token]
+            item_ids = [str(parse_item_token(token)[0]) for token in tokens]
+            for itemid in item_ids:
                 train_data.append((userid,itemid,int(1)))
         return self._convert_data_to_dict(train_data)
 
@@ -83,7 +86,7 @@ class ItemCFBasedSimilarity:
 
     def load_similarity_dict(self, similarity_dict_path):
         if not similarity_dict_path:
-            raise ValueErroe('invalid path')
+            raise ValueError('invalid path')
         elif not os.path.exists(similarity_dict_path):
             print("the similirity dict not exist, generating...")
             self._generate_item_similarity(save_path=self.similarity_path)

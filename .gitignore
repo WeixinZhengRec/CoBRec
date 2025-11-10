@@ -1,0 +1,8 @@
+src/__pycache__/
+.vscode/
+src/BERT4Rec-VAE-Pytorch/
+src/BERT4Rec/
+src/**/*.log
+data/*
+src/output/*
+src/**/*.png

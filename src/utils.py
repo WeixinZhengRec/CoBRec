@@ -23,6 +23,7 @@ def set_seed(seed):
     torch.backends.cudnn.deterministic = True
 
 def nCr(n,r):
+    """计算组合数nCr"""
     f = math.factorial
     return f(n) // f(r) // f(n-r)
 
@@ -31,11 +32,58 @@ def check_path(path):
         os.makedirs(path)
         print(f'{path} created')
 
+def parse_item_token(token):
+    """Parse a token which may include watch-time metadata."""
+    if ':' in token:
+        item_str, watch_time_str = token.split(':', 1)
+        return int(item_str), int(watch_time_str)
+    return int(token), None
+
+def sequence_to_item_ids(sequence):
+    """Extract plain item ids from a sequence that may store (item, watch_time)."""
+    return [item[0] if isinstance(item, (tuple, list)) else item for item in sequence]
+
+def sequence_to_watch_times(sequence, fill_value=None):
+    """Extract watch-time values from a sequence, returning ``fill_value`` when absent."""
+    if sequence and isinstance(sequence[0], (tuple, list)):
+        return [item[1] for item in sequence]
+    return [fill_value for _ in sequence]
+
 def neg_sample(item_set, item_size):  # 前闭后闭
     item = random.randint(1, item_size - 1)
     while item in item_set:
         item = random.randint(1, item_size - 1)
     return item
+
+
+def generate_test_neg_items(user_seq, item_size, num_negatives=100):
+    """Pre-sample fixed negative items for evaluation.
+
+    Ensures that each user receives ``num_negatives`` unique items that are
+    not part of their interaction history. Falls back to sampling with
+    replacement if the candidate pool is smaller than ``num_negatives``.
+    """
+    all_items = set(range(1, item_size))
+    test_neg_items = []
+
+    for seq in user_seq:
+        interacted = set(sequence_to_item_ids(seq))
+        candidates = list(all_items - interacted)
+
+        if len(candidates) >= num_negatives:
+            negatives = random.sample(candidates, num_negatives)
+        else:
+            if not candidates:
+                raise ValueError(
+                    "Cannot sample negatives: user has interacted with all available items."
+                )
+            repeats = random.choices(candidates, k=num_negatives - len(candidates))
+            negatives = candidates + repeats
+            negatives = negatives[:num_negatives]
+
+        test_neg_items.append(negatives)
+
+    return test_neg_items
 
 class EarlyStopping:
     """Early stops the training if validation loss doesn't improve after a given patience."""
@@ -103,7 +151,8 @@ def generate_rating_matrix_valid(user_seq, num_users, num_items):
     col = []
     data = []
     for user_id, item_list in enumerate(user_seq):
-        for item in item_list[:-2]: #
+        item_ids = sequence_to_item_ids(item_list)
+        for item in item_ids[:-2]: #
             row.append(user_id)
             col.append(item)
             data.append(1)
@@ -121,7 +170,8 @@ def generate_rating_matrix_test(user_seq, num_users, num_items):
     col = []
     data = []
     for user_id, item_list in enumerate(user_seq):
-        for item in item_list[:-1]: #
+        item_ids = sequence_to_item_ids(item_list)
+        for item in item_ids[:-1]: #
             row.append(user_id)
             col.append(item)
             data.append(1)
@@ -139,10 +189,10 @@ def get_user_seqs(data_file):
     item_set = set()
     for line in lines:
         user, items = line.strip().split(' ', 1)
-        items = items.split(' ')
-        items = [int(item) for item in items]
-        user_seq.append(items)
-        item_set = item_set | set(items)
+        tokens = [token for token in items.split(' ') if token]
+        parsed_items = [parse_item_token(token) for token in tokens]
+        user_seq.append(parsed_items)
+        item_set |= {item_id for item_id, _ in parsed_items}
     max_item = max(item_set)
 
     num_users = len(lines)
@@ -159,11 +209,11 @@ def get_user_seqs_long(data_file):
     item_set = set()
     for line in lines:
         user, items = line.strip().split(' ', 1)
-        items = items.split(' ')
-        items = [int(item) for item in items]
-        long_sequence.extend(items) # 后面的都是采的负例
-        user_seq.append(items)
-        item_set = item_set | set(items)
+        tokens = [token for token in items.split(' ') if token]
+        parsed_items = [parse_item_token(token) for token in tokens]
+        long_sequence.extend(sequence_to_item_ids(parsed_items)) # 后面的都是采的负例
+        user_seq.append(parsed_items)
+        item_set |= {item_id for item_id, _ in parsed_items}
     max_item = max(item_set)
 
     return user_seq, max_item, long_sequence
@@ -174,19 +224,19 @@ def get_user_seqs_and_sample(data_file, sample_file):
     item_set = set()
     for line in lines:
         user, items = line.strip().split(' ', 1)
-        items = items.split(' ')
-        items = [int(item) for item in items]
-        user_seq.append(items)
-        item_set = item_set | set(items)
+        tokens = [token for token in items.split(' ') if token]
+        parsed_items = [parse_item_token(token) for token in tokens]
+        user_seq.append(parsed_items)
+        item_set |= {item_id for item_id, _ in parsed_items}
     max_item = max(item_set)
 
     lines = open(sample_file).readlines()
     sample_seq = []
     for line in lines:
         user, items = line.strip().split(' ', 1)
-        items = items.split(' ')
-        items = [int(item) for item in items]
-        sample_seq.append(items)
+        tokens = [token for token in items.split(' ') if token]
+        sample_items = [parse_item_token(token)[0] for token in tokens]
+        sample_seq.append(sample_items)
 
     assert len(user_seq) == len(sample_seq)
 
