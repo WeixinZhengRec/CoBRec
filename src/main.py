@@ -8,11 +8,11 @@ import argparse
 
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 
-from datasets import RecWithContrastiveLearningDataset
+from datasets import RecWithContrastiveLearningDataset, build_watch_time_stats, clean_data
 
 from trainers import CoSeRecTrainer
 from models import SASRecModel, OfflineItemSimilarity, OnlineItemSimilarity, ItemAdjustmentModel
-from utils import EarlyStopping, get_user_seqs, get_item2attribute_json, check_path, set_seed, generate_test_neg_items
+from utils import EarlyStopping, get_user_seqs, get_item2attribute_json, check_path, set_seed, generate_test_neg_items, GateScoreVisualizer
 
 def show_args_info(args):
     print(f"--------------------Configure Info:------------")
@@ -31,13 +31,17 @@ def main():
     parser.add_argument('--full_sort', action='store_true',
                         help='Use full-item ranking for evaluation instead of sampled negatives.')
     parser.add_argument("--num_test_negatives", type=int, default=100, help="number of negative samples for evaluation")
+    parser.add_argument('--log_gate_score', action='store_true',
+                        help='Log gate scores vs watch_time[1] each epoch during eval/test.')
+    parser.add_argument('--gate_score_dir', type=str, default='visual/',
+                        help='Directory to save gate score logs (defaults to output/<run>_gate).')
 
     #data augmentation args
     parser.add_argument('--noise_ratio', default=0.0, type=float, \
                         help="percentage of negative interactions in a sequence - robustness analysis")
     parser.add_argument('--training_data_ratio', default=1.0, type=float, \
                         help="percentage of training samples used for training - robustness analysis")
-    parser.add_argument('--augment_threshold', default=4, type=int, \
+    parser.add_argument('--augment_threshold', default=6, type=int, \
                         help="control augmentations on short and long sequences.\
                         default:-1, means all augmentations types are allowed for all sequences.\
                         For sequence length < augment_threshold: Insert, and Substitute methods are allowed \
@@ -60,12 +64,18 @@ def main():
     parser.add_argument('--use_item_adjustment', action='store_true', \
                         help="Load ItemAdjustmentModel to refine noise tokens during insert/substitute augmentations.")
     parser.add_argument("--tao", type=float, default=0.2, help="crop ratio for crop operator")
-    parser.add_argument("--gamma", type=float, default=0.7, help="mask ratio for mask operator")
-    parser.add_argument("--beta", type=float, default=0.2, help="reorder ratio for reorder operator") 
-    parser.add_argument("--substitute_rate", type=float, default=0.1, \
-                        help="substitute ratio for substitute operator")
-    parser.add_argument("--insert_rate", type=float, default=0.4, \
-                        help="insert ratio for insert operator")
+    parser.add_argument("--gamma", type=float, default=0.7, help="mask ratio for mask operator") # 0.7 0.5
+    parser.add_argument("--beta", type=float, default=0.2, help="reorder ratio for reorder operator") # 0.2
+    parser.add_argument("--substitute_rate", type=float, default=0.5, \
+                        help="substitute ratio for substitute operator") # 0.1 0.8
+    parser.add_argument("--insert_rate", type=float, default=0.7, \
+                        help="insert ratio for insert operator") # 0.4 0.3
+    parser.add_argument("--mask_score_threshold", type=float, default=3, \
+                        help="confidence threshold for score-driven masking") # 0.4
+    parser.add_argument("--substitute_score_threshold", type=float, default=3, \
+                        help="confidence threshold for score-driven substitution") # 0.4
+    parser.add_argument("--insert_score_threshold", type=float, default=3, \
+                        help="confidence threshold for score-driven insertion") # 0.8
     parser.add_argument("--max_insert_num_per_pos", type=int, default=1, \
                         help="maximum insert items per position for insert operator - not studied")
 
@@ -92,11 +102,19 @@ def main():
     parser.add_argument("--epochs", type=int, default=300, help="number of epochs")
     parser.add_argument("--no_cuda", action="store_true")
     parser.add_argument("--log_freq", type=int, default=1, help="per epoch print res")
-    parser.add_argument("--seed", default=1, type=int)
+    parser.add_argument("--seed", default=42, type=int)
     parser.add_argument("--cf_weight", type=float, default=0.1, \
                         help="weight of contrastive learning task")
     parser.add_argument("--rec_weight", type=float, default=1.0, \
                         help="weight of contrastive learning task")
+    
+    # 消融实验
+    parser.add_argument("--enable_time_model", action='store_true', \
+                        help="remove time information from model")
+    parser.add_argument("--enable_watch_time_gate", action='store_true', \
+                        help="remove watch_time gate from model") # 应该也算在time_model里面！如果上面false这个也是false
+    parser.add_argument("--enable_diff_time_model", action='store_true', \
+                        help="use 0/1/2-order watch-time differences for time modeling")
 
     #learning related
     parser.add_argument("--weight_decay", type=float, default=0.0, help="weight_decay of adam")
@@ -115,8 +133,19 @@ def main():
     print("Using Cuda:", torch.cuda.is_available())
     args.data_file = args.data_dir + args.data_name + '.txt'
 
+    if 'KuaiSAR' in args.data_file:
+        ucore = args.data_name.split('.')[0].split('/')[-1].split('-')[-2]
+        icore = args.data_name.split('.')[0].split('/')[-1].split('-')[-1]
+        args.data_file = f'/home/zwx/codes/SR/dataset/KuaiSAR/data/cleaned/ours-{ucore}-{icore}.txt'
+        print(f"KuaiSAR dataset detected. Updated data_file path to {args.data_file}")
+    elif 'KuaiRec' in args.data_file:
+        args.data_file = '/home/zwx/codes/SR/dataset/KuaiRec/data/cleaned/ours-u5-i5.txt'
+    elif 'KuaiRand' in args.data_file:
+        args.data_file = '/home/zwx/codes/SR/dataset/KuaiRand-27K/data/cleaned/ours-u10-i10.txt'
+
     user_seq, max_item, valid_rating_matrix, test_rating_matrix = \
         get_user_seqs(args.data_file)
+    user_seq = clean_data(user_seq, max_seq_length=args.max_seq_length, holdout=2)
 
     args.item_size = max_item + 2
     args.mask_id = max_item + 1
@@ -134,6 +163,15 @@ def main():
     with open(args.log_file, 'a') as f:
         f.write(str(args) + '\n')
 
+    stats = build_watch_time_stats(user_seq, max_seq_length=args.max_seq_length, holdout=2)
+    args.item_time_stats = stats['item_time_stats']
+    args.user_time_stats = stats['user_time_stats']
+    args.item_mean_bias_stats = stats['item_mean_bias_stats']
+    args.user_mean_bias_stats = stats['user_mean_bias_stats']
+    args.global_item_mean_bias_stats = stats['global_item_mean_bias_stats']
+    args.global_user_mean_bias_stats = stats['global_user_mean_bias_stats']
+    args.global_item_time_stats = stats['global_time_stats']['item_level']
+    args.global_user_time_stats = stats['global_time_stats']['user_level']
     # set item score in train set to `0` in validation
     args.train_matrix = valid_rating_matrix
 
@@ -150,7 +188,7 @@ def main():
     if args.use_item_adjustment:
         adjustment_checkpoint = os.path.join(args.output_dir, f'ItemAdjust-{args_str}.pt')
         if os.path.exists(adjustment_checkpoint):
-            adjustment_model = ItemAdjustmentModel(args.item_size,64,2,2,'gelu',0.5,0.5,0.02,args.max_seq_length, args.cuda_condition)
+            adjustment_model = ItemAdjustmentModel(args.item_size,64,2,2,'gelu',0.5,0.5,0.02,args.max_seq_length)
             state_dict = torch.load(adjustment_checkpoint, map_location='cpu')
             adjustment_model.load_state_dict(state_dict)
             target_device = torch.device('cuda' if args.cuda_condition else 'cpu')
@@ -192,6 +230,11 @@ def main():
     trainer = CoSeRecTrainer(model, train_dataloader, eval_dataloader,
                               test_dataloader, args)
 
+    if args.log_gate_score:
+        gate_dir = args.gate_score_dir or os.path.join(args.output_dir, f"{args_str}_gate")
+        check_path(gate_dir)
+        trainer.gate_visualizer = GateScoreVisualizer(gate_dir, filename_prefix=args_str)
+
 
     if args.do_eval:
         trainer.args.train_matrix = test_rating_matrix
@@ -206,10 +249,17 @@ def main():
             trainer.train(epoch)
             # evaluate on NDCG@20
             scores, _ = trainer.valid(epoch, full_sort=args.full_sort)
-            early_stopping(np.array(scores[-1:]), trainer.model)
+            early_stopping(np.array(scores[3:4]), trainer.model) # 原来是NDCG@20，改成NDCG@10
+            print('temperature:', trainer.model.log_temperature.item())
             if early_stopping.early_stop:
                 print("Early stopping")
                 break
+            if epoch >= 60:
+                trainer.args.train_matrix = test_rating_matrix
+                print('---------------Change to test_rating_matrix!-------------------')
+                scores, _ = trainer.test(epoch, full_sort=args.full_sort)
+                print('---------------Change back to valid_rating_matrix!-------------------')
+                trainer.args.train_matrix = valid_rating_matrix
         trainer.args.train_matrix = test_rating_matrix
         print('---------------Change to test_rating_matrix!-------------------')
         # load the best model
@@ -221,4 +271,7 @@ def main():
     with open(args.log_file, 'a') as f:
         f.write(args_str + '\n')
         f.write(result_info + '\n')
+
+    if args.log_gate_score and getattr(trainer, 'gate_visualizer', None):
+        trainer.gate_visualizer.finalize()
 main()

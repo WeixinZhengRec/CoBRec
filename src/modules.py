@@ -121,6 +121,25 @@ def swish(x):
 ACT2FN = {"gelu": gelu, "relu": F.relu, "swish": swish}
 
 
+class STCNN(nn.Module):
+    """2D CNN over time (L1) and heads with L2 as channels."""
+
+    def __init__(self, seq_len, num_heads, kernel_size=(1, 3)):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels=num_heads, out_channels=1, kernel_size=(1, 1))
+        self.conv2 = nn.Conv2d(in_channels=1, out_channels=1, kernel_size=kernel_size)
+        self.final_pool = nn.AdaptiveAvgPool2d((None, 1))
+        self.activation = nn.ReLU()
+
+    def forward(self, attention_probs):
+        # attention_probs: [B, heads, L1, L2]; treat head as span channels, L2 as time channels
+        x = self.conv1(attention_probs)  # [B, 1, L1, L2]
+        x = self.activation(x)
+        x = self.conv2(x)  # [B, 1, L1, L2']
+        x = self.final_pool(x)  # [B, 1, L1, 1]
+        return x.squeeze(1)  # [B, L1, 1]
+
+
 class LayerNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-12):
         """Construct a layernorm module in the TF style (epsilon inside the square root).
@@ -163,6 +182,102 @@ class Embeddings(nn.Module):
         embeddings = self.dropout(embeddings)
         return embeddings
 
+class MultiScaleTemporalConvGate(nn.Module):
+    """2D CNN over time (L1) and heads with L2 as channels."""
+    # TODO 需要因果卷积，不然会泄露未来信息
+    def __init__(self, seq_len, channel_size=1):
+        super().__init__()
+        hidden_dim = channel_size * 3
+        # 方案1：固定kernel（简单有效）
+        # self.short_conv = nn.Conv1d(channel_size, hidden_dim, kernel_size=3, padding=0)
+        # self.mid_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=7, padding=0)
+        # self.long_conv = nn.Conv1d(hidden_dim, channel_size, kernel_size=15, padding=0)
+        
+        # 方案2：空洞卷积（推荐）
+        self.short_conv = nn.Conv1d(channel_size, hidden_dim, kernel_size=3, dilation=1, padding=0)
+        self.mid_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, dilation=4, padding=0)
+        self.long_conv = nn.Conv1d(hidden_dim, channel_size, kernel_size=3, dilation=8, padding=0)
+        # 短期/中期/长期兴趣融合层，使用因果卷积避免未来信息泄露
+        # self.short_conv = nn.Conv1d(channel_size, hidden_dim, kernel_size=3, padding=0)
+        # self.mid_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=0)
+        # self.long_conv = nn.Conv1d(hidden_dim, channel_size, kernel_size=3, padding=0, dilation=2)
+        self.residual_conv = nn.Conv1d(channel_size, channel_size, kernel_size=1)
+        self.out = nn.Conv1d(channel_size, channel_size, kernel_size=1)
+        self.relu = nn.ReLU()
+
+
+    def _causal_conv(self, conv, x, mask):
+        # 左侧填充实现因果卷积（仅使用过去和当前位置信息）
+        pad_len = (conv.kernel_size[0] - 1) * conv.dilation[0]
+        x = F.pad(x, (pad_len, 0))
+        x = conv(x)
+        if mask is not None:
+            x = x * mask
+        return x
+
+    def forward(self, watch_times, mask=None):
+        """
+        输入: [B, L], mask: 无意义的部分使用0，有意义为1
+        输出: [B, L] 或 [B, L, output_dim]
+        """
+        # 添加通道维度
+        x = watch_times.unsqueeze(1)  # [B, 1, L]
+        if mask is not None:
+            mask = mask.unsqueeze(1)  # [B, 1, L]
+        else:
+            mask = (watch_times != 0).float().unsqueeze(1)  # [B, 1, L]
+
+        # 残差链接
+        residual = self.residual_conv(x) * mask  # [B, 1, L]
+
+        # 逐层因果卷积
+        # x = self.relu(self._causal_conv(self.short_conv, x, mask))
+        # x = self.relu(self._causal_conv(self.mid_conv, x + residual, mask))
+        # x = self._causal_conv(self.long_conv, x + residual, mask)
+
+        x = self._causal_conv(self.short_conv, x, mask)
+        x = self._causal_conv(self.mid_conv, x + residual, mask)
+        x = self.relu(self._causal_conv(self.long_conv, x + residual, mask))
+        x = torch.sigmoid(self.out(x)) * mask  # [B, 1, L]
+
+        # 输出 gate(残差链接)
+        # x = torch.sigmoid(x) * mask  # [B, 1, L]
+        
+        # 处理输出维度
+        return x.squeeze(1)  # [B, L]
+
+
+class CausalDiffTCN(nn.Module):
+    def __init__(self, channel_size):
+        super().__init__()
+        hidden_dim = max(channel_size, 1)
+        self.short_conv = nn.Conv1d(channel_size, hidden_dim, kernel_size=3, dilation=1, padding=0)
+        self.mid_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, dilation=4, padding=0)
+        self.long_conv = nn.Conv1d(hidden_dim, channel_size, kernel_size=3, dilation=8, padding=0)
+        self.activation = nn.GELU()
+
+    def _causal_conv(self, conv, x, mask):
+        pad_len = (conv.kernel_size[0] - 1) * conv.dilation[0]
+        x = F.pad(x, (pad_len, 0))
+        x = conv(x)
+        if mask is not None:
+            x = x * mask
+        return x
+
+    def forward(self, x, mask=None):
+        if x is None:
+            return None
+        x = x.permute(0, 2, 1)
+        if mask is None: # BUG 原先的value就有0空值问题没有处理
+            mask = torch.ones_like(x)
+        # diff1(前三个维度）的前一个位置是无效的需要mask，diff2（后3维度）的前两个位置需要mask
+        mask[:, :3, :1] = 0
+        mask[:, 3:, :2] = 0
+        x = self.activation(self._causal_conv(self.short_conv, x, mask))
+        x = self.activation(self._causal_conv(self.mid_conv, x, mask))
+        x = self._causal_conv(self.long_conv, x, mask)
+        return x.permute(0, 2, 1)
+
 class SelfAttention(nn.Module):
     def __init__(self, args):
         super(SelfAttention, self).__init__()
@@ -178,6 +293,46 @@ class SelfAttention(nn.Module):
         self.key = nn.Linear(args.hidden_size, self.all_head_size)
         self.value = nn.Linear(args.hidden_size, self.all_head_size)
 
+        self.enable_watch_time_gate = args.enable_watch_time_gate
+        if self.enable_watch_time_gate:
+            # self.stcnn = nn.Sequential(
+            #     # 先聚合head维度(空间维度) heads->1
+            #     nn.Conv2d(in_channels=args.num_attention_heads, out_channels=1, kernel_size=(1,1)),
+            #     # 再聚合最后的seq_len维度 L->1
+            #     # nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,args.max_seq_length)), # 或者换成下面三行
+            #     nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,3)), # 局部感受野（短期兴趣）-参数更少，更适合推荐？
+            #     nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,3)),
+            #     nn.AdaptiveAvgPool2d((None,1)),
+            #     nn.ReLU(), # [B, 1, L, 1]
+            #     nn.Flatten(start_dim=1, end_dim=2) # [B, L, 1]
+            # )
+            # self.tcn = MultiScaleTemporalConvGate(seq_len=args.max_seq_length)
+            # self.gate_proj = nn.Linear(watch_time_dim, 1) # attn级别的gate
+            watch_time_dim = getattr(args, 'watch_time_dim', 3)
+            self.raw_watch_dim = max(3, watch_time_dim//3)
+            self.diff_watch_dim = max(watch_time_dim - self.raw_watch_dim, 0)
+            self.raw_k_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+            self.raw_v_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+            self.diff_tcn = CausalDiffTCN(self.diff_watch_dim) if self.diff_watch_dim > 0 else None
+            self.diff_q_proj = nn.Linear(self.diff_watch_dim, self.all_head_size) if self.diff_watch_dim > 0 else None
+
+            if args.enable_watch_time_gate:
+                # self.gate_proj = nn.Sequential(
+                #     # nn.BatchNorm1d(watch_time_dim),
+                #     # nn.Linear(watch_time_dim, watch_time_dim),
+                #     # nn.ReLU(),
+                #     # nn.LayerNorm(watch_time_dim, eps=1e-12),
+                #     nn.Linear(watch_time_dim, self.num_attention_heads),
+                #     # nn.ReLU(),
+                #     # nn.Tanh(),
+                #     # nn.Sigmoid()
+                # )
+                self.gate_proj = nn.Linear(self.raw_watch_dim, args.hidden_size)
+            # self.gate_proj = nn.Linear(watch_time_dim, self.all_head_size) # embed级别的gate
+            # self.gate_proj = nn.Linear(watch_time_dim+1, self.num_attention_heads) # item级别的gate
+            # self.gate_proj = nn.Linear(args.hidden_size, self.all_head_size)
+            # self.stcnn = STCNN(seq_len=args.max_seq_length, num_heads=args.num_attention_heads)
+
         self.attn_dropout = nn.Dropout(args.attention_probs_dropout_prob)
 
         # 做完self-attention 做一个前馈全连接 LayerNorm 输出
@@ -190,14 +345,24 @@ class SelfAttention(nn.Module):
         x = x.view(*new_x_shape)
         return x.permute(0, 2, 1, 3)
 
-    def forward(self, input_tensor, attention_mask):
+    def forward(self, input_tensor, attention_mask, watch_times=None, ret_score=False): # watch_times:[B, L, 3] or [B, L, 9]
+        gate_score = None
         mixed_query_layer = self.query(input_tensor)
         mixed_key_layer = self.key(input_tensor)
         mixed_value_layer = self.value(input_tensor)
+        if watch_times is not None and self.enable_watch_time_gate:
+            watch_times = watch_times.to(dtype=input_tensor.dtype)
+            raw_watch = watch_times[:, :, :self.raw_watch_dim]
+            mixed_key_layer = mixed_key_layer + self.raw_k_proj(raw_watch)
+            mixed_value_layer = mixed_value_layer + self.raw_v_proj(raw_watch)
+            if self.diff_tcn is not None and self.diff_q_proj is not None:
+                diff_watch = watch_times[:, :, self.raw_watch_dim:]
+                diff_repr = self.diff_tcn(diff_watch)  # [B, L, diff_dim]
+                mixed_query_layer = mixed_query_layer + self.diff_q_proj(diff_repr)
 
         query_layer = self.transpose_for_scores(mixed_query_layer)
         key_layer = self.transpose_for_scores(mixed_key_layer)
-        value_layer = self.transpose_for_scores(mixed_value_layer)
+        value_layer = self.transpose_for_scores(mixed_value_layer) # [B, heads, L, head_dim]
 
         # Take the dot product between "query" and "key" to get the raw attention scores.
         attention_scores = torch.matmul(query_layer, key_layer.transpose(-1, -2))
@@ -214,13 +379,43 @@ class SelfAttention(nn.Module):
         # seem a bit unusual, but is taken from the original Transformer paper.
         # Fixme
         attention_probs = self.attn_dropout(attention_probs)
-        context_layer = torch.matmul(attention_probs, value_layer)
+        if self.enable_watch_time_gate and watch_times is not None and False:
+            # 稀疏注意力 attn级别的gate(参考别的观看时长序列实现个性化门控),物品个性化+模型学习用户个性化，非cl效果不好
+            gate_score = self.tcn(watch_times[:,:,1])  # [B, L]
+            attention_probs = attention_probs * gate_score.unsqueeze(1).unsqueeze(-1)  # [B, heads, L, L] * [B, 1, L, 1]
+            # watch_times = self.gate_proj(watch_times).unsqueeze(1)
+            # attention_probs = attention_probs * torch.sigmoid(watch_times)  # [B, heads, L, L] * [B, 1, L, 1]
+        context_layer = torch.matmul(attention_probs, value_layer) # [B, heads, L, L] x [B, heads, L, head_dim] -> [B, heads, L, head_dim]
+        if self.enable_watch_time_gate and watch_times is not None and False:
+            # gate_input = input_tensor  # [B, L, hidden]
+            # gate_score = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, hidden]
+            # gate_score = gate_score.view(gate_score.size(0), gate_score.size(1), self.num_attention_heads, self.attention_head_size)
+            # gate_score = gate_score.permute(0, 2, 1, 3).contiguous()      # [B, heads, L, head_dim]
+            # context_layer = context_layer * gate_score
+            # =======================embed级别========================
+            gate_input = watch_times[:,:,:self.raw_watch_dim].to(context_layer.dtype)  # [B, L, hidden]
+            gate = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, hidden]
+            gate = gate.view(gate.size(0), gate.size(1), self.num_attention_heads, self.attention_head_size)
+            gate = gate.permute(0, 2, 1, 3).contiguous()      # [B, heads, L, head_dim]
+            context_layer = context_layer * gate
+            # =======================item级别========================
+            # gate_input = watch_times.to(context_layer.dtype)  # [B, L, watch_time_dim]
+            # gate_score = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, heads] TODO 注意可视化需要[B, L]
+            # gate = gate_score.unsqueeze(-1).permute(0, 2, 1, 3).contiguous()      # [B, heads, L, 1]
+            # context_layer = context_layer * gate
+            # TODO 加入因果关系约束，不要引入未来信息(正则化和probs)——把gate提前到probs计算部分，类似稀疏注意力（需要证明等价性），实现因果+多头的复杂门控(每个时间和每个头都是个性化的)
+            # ======================================================
+
         context_layer = context_layer.permute(0, 2, 1, 3).contiguous()
         new_context_layer_shape = context_layer.size()[:-2] + (self.all_head_size,)
         context_layer = context_layer.view(*new_context_layer_shape)
+
         hidden_states = self.dense(context_layer)
         hidden_states = self.out_dropout(hidden_states)
         hidden_states = self.LayerNorm(hidden_states + input_tensor)
+
+        if ret_score:
+            return hidden_states, gate_score
 
         return hidden_states
 
@@ -257,9 +452,16 @@ class Layer(nn.Module):
         self.attention = SelfAttention(args)
         self.intermediate = Intermediate(args)
 
-    def forward(self, hidden_states, attention_mask):
-        attention_output = self.attention(hidden_states, attention_mask)
+    def forward(self, hidden_states, attention_mask, watch_times=None, ret_score=False):
+        if ret_score:
+            attention_output, gate_score = self.attention(hidden_states, attention_mask, watch_times, ret_score=True)
+        else:
+            attention_output = self.attention(hidden_states, attention_mask, watch_times)
+            gate_score = None
+
         intermediate_output = self.intermediate(attention_output)
+        if ret_score:
+            return intermediate_output, gate_score
         return intermediate_output
 
 
@@ -270,12 +472,18 @@ class Encoder(nn.Module):
         self.layer = nn.ModuleList([copy.deepcopy(layer)
                                     for _ in range(args.num_hidden_layers)])
 
-    def forward(self, hidden_states, attention_mask, output_all_encoded_layers=True):
+    def forward(self, hidden_states, attention_mask, output_all_encoded_layers=True, watch_times=None, ret_score=False):
         all_encoder_layers = []
+        gate_score = None
         for layer_module in self.layer:
-            hidden_states = layer_module(hidden_states, attention_mask)
+            if ret_score:
+                hidden_states, gate_score = layer_module(hidden_states, attention_mask, watch_times, ret_score=True)
+            else:
+                hidden_states = layer_module(hidden_states, attention_mask, watch_times)
             if output_all_encoded_layers:
                 all_encoder_layers.append(hidden_states)
         if not output_all_encoded_layers:
             all_encoder_layers.append(hidden_states)
+        if ret_score:
+            return all_encoder_layers, gate_score
         return all_encoder_layers

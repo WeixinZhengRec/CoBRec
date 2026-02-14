@@ -23,28 +23,125 @@ try:
 except ImportError:  # optional dependency
     light_gcn = None
 
+import torch.nn.functional as F
+
+
+
+class MultiScaleTemporalConvGate(nn.Module):
+    """2D CNN over time (L1) and heads with L2 as channels."""
+    # TODO 需要因果卷积，不然会泄露未来信息 BUG 需要捕获数据波动
+    def __init__(self, seq_len, channel_size=3):
+        super().__init__()
+        # 方案2：空洞卷积（推荐）
+        self.short_conv = nn.Conv1d(channel_size, 16, kernel_size=3, dilation=1, padding=0)
+        self.mid_conv = nn.Conv1d(16, 32, kernel_size=3, dilation=4, padding=0)
+        self.long_conv = nn.Conv1d(32, 64, kernel_size=3, dilation=8, padding=0)
+        self.relu = nn.GELU()
+
+
+    def _causal_conv(self, conv, x, mask):
+        # 左侧填充实现因果卷积（仅使用过去和当前位置信息）
+        pad_len = (conv.kernel_size[0] - 1) * conv.dilation[0]
+        x = F.pad(x, (pad_len, 0))
+        x = conv(x)
+        if mask is not None:
+            x = x * mask
+        return x
+
+    def forward(self, watch_times, mask=None):
+        """
+        输入: [B, L, 3], mask: 无意义的部分使用0，有意义为1
+        输出: [B, L, output_dim]
+        """
+        # 添加通道维度
+        x = watch_times.permute(0, 2, 1)  # [B, 3, L]
+        if mask is not None:
+            mask = mask.unsqueeze(1)  # [B, 1, L]
+        else:
+            mask = torch.max((x != 0).float(), dim=1, keepdim=True)[0]  # [B, 1, L]
+            # print("Generated mask shape:", mask.shape)
+
+        x = self.relu(self._causal_conv(self.short_conv, x, mask)) # [B, 16, L]
+        x = self.relu(self._causal_conv(self.mid_conv, x, mask))
+        x = self._causal_conv(self.long_conv, x, mask)
+
+        return x.permute(0, 2, 1)  # [B, L, 64]
+
+
 class SASRecModel(nn.Module):
     def __init__(self, args):
         super(SASRecModel, self).__init__()
+        self.base_watch_time_dim = getattr(args, 'watch_time_dim', 3)
+        args.watch_time_dim = self.base_watch_time_dim
+        if getattr(args, 'enable_diff_time_model', False):
+            args.watch_time_dim = self.base_watch_time_dim * 3
         self.item_embeddings = nn.Embedding(args.item_size, args.hidden_size, padding_idx=0)
         self.position_embeddings = nn.Embedding(args.max_seq_length, args.hidden_size)
         self.item_encoder = Encoder(args)
         self.LayerNorm = LayerNorm(args.hidden_size, eps=1e-12)
         self.dropout = nn.Dropout(args.hidden_dropout_prob)
+        # (user_score, item_score, fused_score)
+        self.watch_time_dropout = nn.Dropout(0.1) # 丢弃部分watch-time信息，增强鲁棒性
+        # self.temperature = nn.Parameter(torch.tensor(2.0))
+        self.log_temperature = nn.Parameter(torch.log(torch.tensor(2.0)))
+        if args.enable_time_model:
+            # self.watch_time_embedding = MultiScaleTemporalConvGate(seq_len=args.max_seq_length, channel_size=args.watch_time_dim)
+            self.watch_time_embedding = nn.Sequential(
+                # nn.LayerNorm(args.watch_time_dim, eps=1e-12), # 应该放Linear后,因为输入分布不一样
+                nn.Linear(args.watch_time_dim, args.hidden_size),
+                # nn.ReLU(),
+                nn.GELU(),
+                nn.Linear(args.hidden_size, args.hidden_size),
+            )
+            self.gate = nn.Linear(args.hidden_size, args.hidden_size)
+            # self.gate = nn.Linear(args.hidden_size, 1)
         self.args = args
 
         self.criterion = nn.BCELoss(reduction='none')
         self.apply(self.init_weights)
 
+    def _build_diff_features(self, watch_times, input_ids):
+        # TODO 对1,2阶差分做TCN,
+        if watch_times is None or not getattr(self.args, 'enable_diff_time_model', False):
+            return watch_times
+
+        diff1 = torch.zeros_like(watch_times)
+        diff1[:, 1:, :] = watch_times[:, 1:, :] - watch_times[:, :-1, :]
+        diff2 = torch.zeros_like(watch_times)
+        diff2[:, 1:, :] = diff1[:, 1:, :] - diff1[:, :-1, :]
+
+        valid_mask = input_ids > 0
+        prev_mask = torch.zeros_like(valid_mask)
+        prev_mask[:, 1:] = valid_mask[:, :-1]
+        prev2_mask = torch.zeros_like(valid_mask)
+        prev2_mask[:, 2:] = valid_mask[:, :-2]
+
+        diff1 = diff1 * (valid_mask & prev_mask).unsqueeze(-1)
+        diff2 = diff2 * (valid_mask & prev_mask & prev2_mask).unsqueeze(-1)
+
+        return torch.cat([watch_times, diff1, diff2], dim=-1)
+
 
     # Positional Embedding
-    def add_position_embedding(self, sequence):
+    def add_position_embedding(self, sequence, watch_times=None):
 
         seq_length = sequence.size(1)
         position_ids = torch.arange(seq_length, dtype=torch.long, device=sequence.device)
         position_ids = position_ids.unsqueeze(0).expand_as(sequence)
-        item_embeddings = self.item_embeddings(sequence)
+        item_embeddings = self.item_embeddings(sequence) # [B, L, H]
         position_embeddings = self.position_embeddings(position_ids)
+        if self.args.enable_time_model: # 应该用embeddings而不是gate
+            watch_time_embeddings = self.watch_time_embedding(watch_times)
+            # 门控加权融合
+            # temp = F.softplus(self.temperature) # 保证温度为正数
+            # temp = torch.exp(self.log_temperature)
+            # combined = torch.cat([watch_time_embeddings, item_embeddings], dim=-1) # 应该和物品无关?因为去偏了
+            # gate_score = torch.sigmoid(self.gate(combined)) # [B, L, dim]
+            # sequence_emb = item_embeddings + watch_time_embeddings*gate_score TODO 试试乘法融合
+            # 门控信息+上下文信息
+            # item_embeddings = gate_score * item_embeddings + (1 - gate_score) * watch_time_embeddings
+            gate_score = torch.sigmoid(self.gate(watch_time_embeddings))
+            item_embeddings = gate_score * item_embeddings + watch_time_embeddings
         sequence_emb = item_embeddings + position_embeddings
         sequence_emb = self.LayerNorm(sequence_emb)
         sequence_emb = self.dropout(sequence_emb)
@@ -52,7 +149,7 @@ class SASRecModel(nn.Module):
         return sequence_emb
 
     # model same as SASRec
-    def transformer_encoder(self, input_ids):
+    def transformer_encoder(self, input_ids, watch_times=None, ret_scores=False):
 
         attention_mask = (input_ids > 0).long()
         extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2) # torch.int64
@@ -69,13 +166,33 @@ class SASRecModel(nn.Module):
         extended_attention_mask = extended_attention_mask.to(dtype=next(self.parameters()).dtype) # fp16 compatibility
         extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
 
-        sequence_emb = self.add_position_embedding(input_ids)
+        normalized_watch_times = None
+        if self.args.enable_time_model or self.args.enable_watch_time_gate:
+            normalized_watch_times = watch_times.to(dtype=next(self.parameters()).dtype)
+            normalized_watch_times = self._build_diff_features(normalized_watch_times, input_ids)
+            normalized_watch_times = self.watch_time_dropout(normalized_watch_times)
 
-        item_encoded_layers = self.item_encoder(sequence_emb,
-                                                extended_attention_mask,
-                                                output_all_encoded_layers=True)
+        sequence_emb = self.add_position_embedding(input_ids, normalized_watch_times)
+
+        if ret_scores:
+            item_encoded_layers, gate_score = self.item_encoder(
+                sequence_emb,
+                extended_attention_mask,
+                output_all_encoded_layers=True,
+                watch_times=normalized_watch_times,
+                ret_score=True,
+            )
+        else:
+            item_encoded_layers = self.item_encoder(
+                sequence_emb,
+                extended_attention_mask,
+                output_all_encoded_layers=True,
+                watch_times=normalized_watch_times,
+            )
 
         sequence_output = item_encoded_layers[-1] # 奇怪，因为output_all_encoded_layers是True所以-1是取最后一层的所有item（但是有的没有意义）
+        if ret_scores:
+            return sequence_output, gate_score
         return sequence_output
 
     def init_weights(self, module):
@@ -98,8 +215,7 @@ class ItemAdjustmentModel(nn.Module):
     # def __init__(self, args):
     def __init__(self, item_size, hidden_size, num_hidden_layers,
                  num_attention_heads, hidden_act, attention_probs_dropout_prob,
-                 hidden_dropout_prob, initializer_range, max_seq_length,
-                 cuda_condition):
+                 hidden_dropout_prob, initializer_range, max_seq_length):
         super(ItemAdjustmentModel, self).__init__()
         args_dict = {'item_size': item_size,
                 'hidden_size': hidden_size,
@@ -109,8 +225,8 @@ class ItemAdjustmentModel(nn.Module):
                 'attention_probs_dropout_prob': attention_probs_dropout_prob,
                 'hidden_dropout_prob': hidden_dropout_prob,
                 'initializer_range': initializer_range,
-                'max_seq_length': max_seq_length,
-                'cuda_condition': cuda_condition}
+            'max_seq_length': max_seq_length,
+            'enable_watch_time_gate': False}
         args = SimpleNamespace(**args_dict)
         self.args = args
         self.item_embeddings = nn.Embedding(args.item_size, args.hidden_size, padding_idx=0)

@@ -7,6 +7,7 @@ import random
 import torch
 import torch.nn as nn
 from torch.optim import Adam
+import torch.nn.functional as F
 
 from torch.utils.data import DataLoader, RandomSampler
 from datasets import RecWithContrastiveLearningDataset
@@ -28,12 +29,22 @@ class Trainer:
 
         self.total_augmentaion_pairs = nCr(self.args.n_views, 2)
         #projection head for contrastive learn task
-        self.projection = nn.Sequential(nn.Linear(self.args.max_seq_length*self.args.hidden_size, \
-                                        512, bias=False), nn.BatchNorm1d(512), nn.ReLU(inplace=True), 
-                                        nn.Linear(512, self.args.hidden_size, bias=True))
+        # self.projection = nn.Sequential(nn.Linear(self.args.max_seq_length*self.args.hidden_size, \
+        #                                 512, bias=False), nn.BatchNorm1d(512), nn.ReLU(inplace=True), 
+        #                                 nn.Linear(512, self.args.hidden_size, bias=True))
+        
+        # self.projection = nn.Linear(args.hidden_size, args.hidden_size) # 影响到了模块初始化，而且Sasrec很敏感
+        r"""FIXME: 是不是改成下面的这个projection更好（参考FRERA中的projector）——这样解耦更多了 TODO SASRec最后要加吗？还是说应该将中间层的输出来projection而不是最终的输出project
+        self.projection = nn.Sequential(
+            nn.Linear(args.hidden_size, args.hidden_size),
+            nn.ReLU(),
+            nn.Linear(args.hidden_size, args.hidden_size),
+        )未initialized
+        """
         if self.cuda_condition:
             self.model.cuda()
-            self.projection.cuda()
+            if hasattr(self, 'projection'):
+                self.projection.cuda()
         # Setting the train and test data loader
         self.train_dataloader = train_dataloader
         self.eval_dataloader = eval_dataloader
@@ -64,9 +75,9 @@ class Trainer:
         
     def train(self, epoch):
         # start to use online item similarity
-        if epoch > self.args.augmentation_warm_up_epoches:
-            print("refresh dataset with updated item embedding")
-            self.train_dataloader = self.__refresh_training_dataset(self.model.item_embeddings)
+        # if epoch > self.args.augmentation_warm_up_epoches:
+        #     print("refresh dataset with updated item embedding")
+        #     self.train_dataloader = self.__refresh_training_dataset(self.model.item_embeddings)
         self.iteration(epoch, self.train_dataloader)
 
     def valid(self, epoch, full_sort=False):
@@ -104,6 +115,7 @@ class Trainer:
             "Epoch": epoch,
             "HIT@5": '{:.4f}'.format(recall[0]), "NDCG@5": '{:.4f}'.format(ndcg[0]),
             "HIT@10": '{:.4f}'.format(recall[1]), "NDCG@10": '{:.4f}'.format(ndcg[1]),
+            "HIT@15": '{:.4f}'.format(recall[2]), "NDCG@15": '{:.4f}'.format(ndcg[2]),
             "HIT@20": '{:.4f}'.format(recall[3]), "NDCG@20": '{:.4f}'.format(ndcg[3])
         }
         print(post_fix)
@@ -118,7 +130,7 @@ class Trainer:
     def load(self, file_name):
         self.model.load_state_dict(torch.load(file_name))
 
-    def cross_entropy(self, seq_out, pos_ids, neg_ids):
+    def cross_entropy(self, seq_out, pos_ids, neg_ids, pos_confidence=None):
         # [batch seq_len hidden_size]
         pos_emb = self.model.item_embeddings(pos_ids)
         neg_emb = self.model.item_embeddings(neg_ids)
@@ -128,17 +140,37 @@ class Trainer:
         seq_emb = seq_out.view(-1, self.args.hidden_size) # [batch*seq_len hidden_size]
         pos_logits = torch.sum(pos * seq_emb, -1) # [batch*seq_len]
         neg_logits = torch.sum(neg * seq_emb, -1)
-        istarget = (pos_ids > 0).view(pos_ids.size(0) * self.model.args.max_seq_length).float() # [batch*seq_len]
+        istarget = (pos_ids > 0).view(pos_ids.size(0) * pos_ids.size(1)).float() # [batch*seq_len]
         loss = torch.sum(
-            - torch.log(torch.sigmoid(pos_logits) + 1e-24) * istarget -
-            torch.log(1 - torch.sigmoid(neg_logits) + 1e-24) * istarget
+            -torch.log(torch.sigmoid(pos_logits) + 1e-24) * istarget
+            -torch.log(1 - torch.sigmoid(neg_logits) + 1e-24) * istarget
         ) / torch.sum(istarget)
-        # create boolean mask on the same device to select valid positions
-        # mask = (pos_ids > 0).view(-1)
-        # pos_labels = torch.ones_like(pos_logits)
-        # neg_labels = torch.zeros_like(neg_logits)
-        # loss = torch.nn.BCEWithLogitsLoss()(pos_logits[mask], pos_labels[mask])
-        # loss += torch.nn.BCEWithLogitsLoss()(neg_logits[mask], neg_labels[mask])
+        return loss
+        if pos_confidence is None:
+            pos_confidence = torch.ones_like(pos_ids, dtype=torch.float, device=pos_ids.device)
+        else:
+            # pos_confidence = torch.clamp(pos_confidence, min=0.5, max=1.0) # TODO 需要做实验?
+            # pos_confidence = 0.1 + 0.9 * pos_confidence # 把0-1压缩到0.5-1之间
+            pos_confidence =0.5 + pos_confidence
+        pos_confidence = pos_confidence.view(-1)
+        weighted_target = pos_confidence * istarget
+
+        pos_loss = F.binary_cross_entropy_with_logits(
+            pos_logits,
+            torch.ones_like(pos_logits),
+            weight=weighted_target,
+            reduction='sum'
+        )
+        neg_loss = F.binary_cross_entropy_with_logits(
+            neg_logits,
+            torch.zeros_like(neg_logits),
+            weight=istarget,
+            reduction='sum'
+        )
+        pos_norm = torch.sum(weighted_target).clamp(min=1e-8)
+        neg_norm = torch.sum(istarget).clamp(min=1e-8)
+        # loss = pos_loss / pos_norm + neg_loss / neg_norm
+        loss = (pos_loss + neg_loss) /neg_norm
 
         return loss
 
@@ -171,26 +203,29 @@ class CoSeRecTrainer(Trainer):
             args
         )
 
-    def _one_pair_contrastive_learning(self, inputs):
+    def _one_pair_contrastive_learning(self, input_ids, input_watch_times):
         '''
         contrastive learning given one pair sequences (batch)
         inputs: [batch1_augmented_data, batch2_augmentated_data]
         '''
-        cl_batch = torch.cat(inputs, dim=0)
-        cl_batch = cl_batch.to(self.device)
-        cl_sequence_output = self.model.transformer_encoder(cl_batch)
+        # cl_batch = torch.cat(inputs, dim=0)
+        # cl_batch = cl_batch.to(self.device)
+        cl_input_ids = torch.cat(input_ids, dim=0).to(self.device)
+        cl_input_watch_times = torch.cat(input_watch_times, dim=0).to(self.device)
+        cl_sequence_output = self.model.transformer_encoder(cl_input_ids, cl_input_watch_times)
         # 在序列推荐中，通常只取最后一个 item 的表示（或使用 pooling），而不是 flatten 整个序列。取掩码平均？
-        mask = (cl_batch > 0).unsqueeze(-1).float()  # [512, 50, 1]
+        mask = (cl_input_ids > 0).unsqueeze(-1).float()  # [512, 50, 1]
         cl_sequence_output = (cl_sequence_output * mask).sum(1)/mask.sum(1).clamp(min=1) # BUG
         # cf_sequence_output = cf_sequence_output[:, -1, :]
-        cl_sequence_flatten = cl_sequence_output.view(cl_batch.shape[0], -1)
+        # cl_sequence_flatten = cl_sequence_output.view(cl_batch.shape[0], -1)
         # 在对比学习中（如 SimCLR），通常会在表示后加一个非线性投影头（MLP）再计算对比损失，以避免表示空间被任务主目标破坏。
-        # cf_output = self.projection(cf_sequence_flatten)
-        batch_size = cl_batch.shape[0]//2
-        cl_output_slice = torch.split(cl_sequence_flatten, batch_size)
+        if hasattr(self, 'projection'):
+            cl_sequence_output = self.projection(cl_sequence_output)
+        batch_size = cl_input_ids.shape[0]//2
+        cl_output_slice = torch.split(cl_sequence_output, batch_size)
         cl_loss = self.cf_criterion(cl_output_slice[0], 
                                 cl_output_slice[1])
-        return cl_loss
+        return cl_loss, cl_output_slice[0], cl_output_slice[1]
 
     def iteration(self, epoch, dataloader, full_sort=True, train=True):
 
@@ -216,21 +251,34 @@ class CoSeRecTrainer(Trainer):
                 '''
                 # 0. batch_data will be sent into the device(GPU or CPU)
                 rec_batch = tuple(t.to(self.device) for t in rec_batch)
-                _, input_ids, target_pos, target_neg, _ = rec_batch
+                _, input_ids, input_watch_times, target_pos, target_neg, _, target_pos_scores = rec_batch[:7]
 
                 # ---------- recommendation task ---------------#
-                sequence_output = self.model.transformer_encoder(input_ids)
-                rec_loss = self.cross_entropy(sequence_output, target_pos, target_neg)
+                sequence_output = self.model.transformer_encoder(input_ids, input_watch_times)
+                pos_confidence = target_pos_scores[:, :, 2]
+                rec_loss = self.cross_entropy(sequence_output, target_pos, target_neg, pos_confidence)
+                # 只计算最后一个位置的 loss
+                # rec_loss = self.cross_entropy(sequence_output[:, -1:], target_pos[:, -1:], target_neg[:, -1:])
 
                 # ---------- contrastive learning task -------------#
-                cl_losses = []
+                cl_losses, tri_losses = [], []
                 for cl_batch in cl_batches:
-                    cl_loss = self._one_pair_contrastive_learning(cl_batch)
+                    cl_input_ids, cl_input_watch_times = cl_batch
+                    cl_loss, cl_output_0, cl_output_1 = self._one_pair_contrastive_learning(cl_input_ids, cl_input_watch_times)
                     cl_losses.append(cl_loss)
+                    # tri_loss 分别拉近不同增强方式下同一序列与原始序列的距离
+                    # seq_mask = (input_ids > 0).unsqueeze(-1).float().to(self.device)
+                    # seq_output = (sequence_output * seq_mask).sum(1)/seq_mask.sum(1).clamp(min=1)
+                    # tri_loss_0 = self.cf_criterion(cl_output_0, seq_output)
+                    # tri_loss_1 = self.cf_criterion(cl_output_1, seq_output)
+                    # tri_losses.append((tri_loss_0 + tri_loss_1)/2)
+
 
                 joint_loss = self.args.rec_weight * rec_loss
                 for cl_loss in cl_losses:
                     joint_loss += self.args.cf_weight * cl_loss
+                for tri_loss in tri_losses:
+                    joint_loss += 0.001 * tri_loss
                 self.optim.zero_grad()
                 joint_loss.backward()
                 # rec_loss.backward()
@@ -273,8 +321,23 @@ class CoSeRecTrainer(Trainer):
                 for i, batch in rec_data_iter:
                     # 0. batch_data will be sent into the device(GPU or cpu)
                     batch = tuple(t.to(self.device) for t in batch)
-                    user_ids, input_ids, target_pos, target_neg, answers = batch
-                    recommend_output = self.model.transformer_encoder(input_ids)
+                    user_ids, input_ids, input_watch_times, target_pos, target_neg, answers, target_pos_scores = batch
+                    gate_score = None
+                    if getattr(self.args, 'log_gate_score', False) and getattr(self, 'gate_visualizer', None) is not None:
+                        recommend_output, gate_score = self.model.transformer_encoder(input_ids, input_watch_times, ret_scores=True)
+                    else:
+                        recommend_output = self.model.transformer_encoder(input_ids, input_watch_times)
+
+                    if gate_score is not None:
+                        mask = (input_ids > 0)
+                        self.gate_visualizer.record(
+                            epoch,
+                            user_ids,
+                            input_ids,
+                            input_watch_times[:, :, 1],
+                            gate_score,
+                            mask,
+                        )
 
                     recommend_output = recommend_output[:, -1, :]
                     # recommendation results
@@ -303,8 +366,23 @@ class CoSeRecTrainer(Trainer):
                 for i, batch in rec_data_iter:
                     # 0. batch_data will be sent into the device(GPU or cpu)
                     batch = tuple(t.to(self.device) for t in batch)
-                    user_ids, input_ids, target_pos, target_neg, answers, sample_negs = batch
-                    recommend_output = self.model.transformer_encoder(input_ids)
+                    user_ids, input_ids, input_watch_times, target_pos, target_neg, answers, target_pos_scores, sample_negs = batch
+                    gate_score = None
+                    if getattr(self.args, 'log_gate_score', False) and getattr(self, 'gate_visualizer', None) is not None:
+                        recommend_output, gate_score = self.model.transformer_encoder(input_ids, input_watch_times, ret_scores=True)
+                    else:
+                        recommend_output = self.model.transformer_encoder(input_ids, input_watch_times)
+
+                    if gate_score is not None:
+                        mask = (input_ids > 0)
+                        self.gate_visualizer.record(
+                            epoch,
+                            user_ids,
+                            input_ids,
+                            input_watch_times[:, :, 1],
+                            gate_score,
+                            mask,
+                        )
                     test_neg_items = torch.cat((answers, sample_negs), -1)
                     recommend_output = recommend_output[:, -1, :]
 

@@ -10,6 +10,7 @@ from scipy.sparse import csr_matrix
 
 import torch
 import torch.nn.functional as F
+from collections import defaultdict
 
 def set_seed(seed):
     random.seed(seed)
@@ -36,7 +37,10 @@ def parse_item_token(token):
     """Parse a token which may include watch-time metadata."""
     if ':' in token:
         item_str, watch_time_str = token.split(':', 1)
-        return int(item_str), int(watch_time_str)
+        if watch_time_str == '' or watch_time_str is None or watch_time_str.isspace():  # 防止空字符串报错
+            raise ValueError(f"Empty watch_time in token: {token}")
+        watch_time = float(watch_time_str) # / 1000  # 转换成秒
+        return int(item_str), np.log1p(watch_time)
     return int(token), None
 
 def sequence_to_item_ids(sequence):
@@ -87,7 +91,7 @@ def generate_test_neg_items(user_seq, item_size, num_negatives=100):
 
 class EarlyStopping:
     """Early stops the training if validation loss doesn't improve after a given patience."""
-    def __init__(self, checkpoint_path, patience=7, verbose=False, delta=0):
+    def __init__(self, checkpoint_path, patience=7, verbose=False, delta=1e-6):
         """
         Args:
             patience (int): How long to wait after last time validation loss improved.
@@ -95,7 +99,7 @@ class EarlyStopping:
             verbose (bool): If True, prints a message for each validation loss improvement.
                             Default: False
             delta (float): Minimum change in the monitored quantity to qualify as an improvement.
-                            Default: 0
+                            Default: 1e-6
         """
         self.checkpoint_path = checkpoint_path
         self.patience = patience
@@ -200,6 +204,8 @@ def get_user_seqs(data_file):
 
     valid_rating_matrix = generate_rating_matrix_valid(user_seq, num_users, num_items)
     test_rating_matrix = generate_rating_matrix_test(user_seq, num_users, num_items)
+    # 最短序列长度
+    print('Min sequence length:', min([len(seq) for seq in user_seq]))
     return user_seq, max_item, valid_rating_matrix, test_rating_matrix
 
 def get_user_seqs_long(data_file):
@@ -326,6 +332,157 @@ def apk(actual, predicted, k=10):
 
     return score / min(len(actual), k)
 
+
+class GateScoreVisualizer:
+    """Collect and visualize gate scores vs. watch_time[1] across epochs."""
+
+    def __init__(self, save_dir: str, filename_prefix: str = "gate_scores") -> None:
+        self.save_dir = save_dir
+        self.filename_prefix = filename_prefix
+        os.makedirs(self.save_dir, exist_ok=True)
+        # epoch -> user_id -> list[{'item_id', 'watch_time', 'gate_score'}]
+        self.epoch_records = defaultdict(lambda: defaultdict(list))
+        # epoch -> { 'per_user': {uid: {'watch_time_mean', 'gate_score_mean'}}, 'overall': {...} }
+        self.epoch_stats = {}
+
+    def record(self, epoch: int, user_ids: torch.Tensor, item_ids: torch.Tensor,
+               watch_time_one: torch.Tensor, gate_scores: torch.Tensor, mask: torch.Tensor) -> None:
+        """Store per-position tuples for one batch and update epoch stats."""
+        # move to cpu for serialization
+        user_ids = user_ids.cpu().numpy()
+        item_ids = item_ids.cpu().numpy()
+        watch_time_one = watch_time_one.cpu().numpy()
+        gate_scores = gate_scores.cpu().detach().numpy()
+        mask = mask.cpu().numpy().astype(bool)
+
+        # ensure epoch slot exists with expected structure
+        if epoch not in self.epoch_stats:
+            self.epoch_stats[epoch] = {"per_user": {}, "overall": {}}
+        else:
+            # migrate legacy shape if any
+            if "per_user" not in self.epoch_stats[epoch]:
+                self.epoch_stats[epoch] = {"per_user": {}, "overall": {}}
+
+        entries = self.epoch_records[epoch]
+        per_user_watch = defaultdict(list)
+        per_user_gate = defaultdict(list)
+        batch_size, seq_len = item_ids.shape
+        for b in range(batch_size):
+            uid = int(user_ids[b])
+            for l in range(seq_len):
+                if not mask[b, l]:
+                    continue
+                wt_val = float(watch_time_one[b, l])
+                gs_val = float(gate_scores[b, l])
+                entries[uid].append({
+                    "item_id": int(item_ids[b, l]),
+                    "watch_time": wt_val,
+                    "gate_score": gs_val,
+                })
+                per_user_watch[uid].append(wt_val)
+                per_user_gate[uid].append(gs_val)
+
+        # aggregate per-user means for this call
+        per_user_stats = {}
+        for uid in per_user_watch:
+            w_list = per_user_watch[uid]
+            g_list = per_user_gate[uid]
+            per_user_stats[uid] = {
+                "watch_time_mean": float(np.mean(w_list)),
+                "gate_score_mean": float(np.mean(g_list)),
+            }
+
+        # merge with previous stats in the same epoch by weighted average on counts
+        epoch_stat = self.epoch_stats[epoch]
+        for uid, stats in per_user_stats.items():
+            prev = epoch_stat["per_user"].get(uid)
+            if prev is None:
+                epoch_stat["per_user"][uid] = {**stats, "count": len(per_user_watch[uid])}
+            else:
+                total_count = prev.get("count", 0) + len(per_user_watch[uid])
+                wt_mean = (prev["watch_time_mean"] * prev.get("count", 0) + stats["watch_time_mean"] * len(per_user_watch[uid])) / total_count
+                gs_mean = (prev["gate_score_mean"] * prev.get("count", 0) + stats["gate_score_mean"] * len(per_user_watch[uid])) / total_count
+                epoch_stat["per_user"][uid] = {
+                    "watch_time_mean": float(wt_mean),
+                    "gate_score_mean": float(gs_mean),
+                    "count": total_count,
+                }
+
+        # update overall mean based on per-user means
+        all_users = epoch_stat["per_user"].values()
+        if all_users:
+            epoch_stat["overall"] = {
+                "watch_time_mean": float(np.mean([u["watch_time_mean"] for u in all_users])),
+                "gate_score_mean": float(np.mean([u["gate_score_mean"] for u in all_users])),
+            }
+
+    def finalize(self) -> None:
+        """Persist collected data and optionally plot epoch-level trends."""
+        # convert defaultdicts to plain dicts for serialization
+        serializable_records = {
+            epoch: {int(uid): items for uid, items in user_dict.items()}
+            for epoch, user_dict in self.epoch_records.items()
+        }
+
+        records_path = os.path.join(self.save_dir, f"{self.filename_prefix}_records.json")
+        with open(records_path, "w") as fp:
+            json.dump(serializable_records, fp, indent=2)
+
+        stats_path = os.path.join(self.save_dir, f"{self.filename_prefix}_stats.json")
+        with open(stats_path, "w") as fp:
+            json.dump(self.epoch_stats, fp, indent=2)
+
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print("matplotlib not installed; skip gate-score plot.")
+            return
+
+        if not self.epoch_stats:
+            return
+
+        epochs = sorted(self.epoch_stats.keys())
+
+        # gather per-point values for scatter and aggregate stats per epoch
+        epoch_watch = {}
+        epoch_gate = {}
+        for e in epochs:
+            for uid, items in self.epoch_records[e].items():
+                # 抽样展示
+                if random.random() > 0.2:
+                    continue
+                if e not in epoch_watch:
+                    epoch_watch[e] = []
+                    epoch_gate[e] = []
+                epoch_watch[e].append(np.mean([rec["watch_time"] for rec in items]))
+                epoch_gate[e].append(np.mean([rec["gate_score"] for rec in items]))
+
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharex=True)
+
+        # watch_time scatter + error bars
+        ax = axes[0]
+        for e in epochs:
+            ax.scatter([e] * len(epoch_watch[e]), epoch_watch[e], s=6, alpha=0.25, color="tab:blue")
+        ax.errorbar(epochs, np.mean(epoch_watch[e]), yerr=np.std(epoch_watch[e]), fmt="o", color="tab:blue", ecolor="tab:blue", capsize=3, label="watch_time[1] mean±std")
+        ax.set_xlabel("epoch")
+        ax.set_ylabel("watch_time[1]")
+        ax.set_xticks(epochs)
+        ax.legend()
+
+        # gate score scatter + error bars
+        ax = axes[1]
+        for e in epochs:
+            ax.scatter([e] * len(epoch_gate[e]), epoch_gate[e], s=6, alpha=0.25, color="tab:orange")
+        ax.errorbar(epochs, np.mean(epoch_gate[e]), yerr=np.std(epoch_gate[e]), fmt="o", color="tab:orange", ecolor="tab:orange", capsize=3, label="gate score mean±std")
+        ax.set_xlabel("epoch")
+        ax.set_ylabel("gate score")
+        ax.set_xticks(epochs)
+        ax.legend()
+
+        plt.tight_layout()
+        plot_path = os.path.join(self.save_dir, f"{self.filename_prefix}_trend.png")
+        plt.savefig(plot_path)
+        plt.close(fig)
 
 def mapk(actual, predicted, k=10):
     """

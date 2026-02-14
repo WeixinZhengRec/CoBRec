@@ -97,13 +97,27 @@ def main() -> None:
     os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu_id
 
     data_file = os.path.join(args.data_dir, args.data_name + '.txt')
+    if 'KuaiSAR' in args.data_name:
+        ucore = args.data_name.split('.')[0].split('/')[-1].split('-')[-2]
+        icore = args.data_name.split('.')[0].split('/')[-1].split('-')[-1]
+        data_file = f'/home/zwx/codes/SR/dataset/KuaiSAR/data/cleaned/ours-{ucore}-{icore}.txt'
+        print(f"KuaiSAR dataset detected. Updated data_file path to {data_file}")
+        # data_file = '/home/zwx/codes/SR/dataset/KuaiSAR/data/cleaned/ours-u20-i20.txt'
+        args.attention_probs_dropout_prob = 0.1
+        args.hidden_dropout_prob = 0.1
+    elif 'KuaiRec' in args.data_name:
+        data_file = '/home/zwx/codes/SR/dataset/KuaiRec/data/cleaned/ours-u5-i5.txt'
+    elif 'KuaiRand' in args.data_name:
+        data_file = '/home/zwx/codes/SR/dataset/KuaiRand-27k/data/cleaned/ours-u10-i10.txt'
     user_seq, max_item, _, _ = get_user_seqs(data_file)
 
     args.item_size = max_item + 2
     args.mask_id = max_item + 1
     train_loader, eval_loader = build_dataloaders(args, user_seq)
 
-    model = ItemAdjustmentModel(args)
+    model = ItemAdjustmentModel(args.item_size, args.hidden_size, args.num_hidden_layers,
+                                args.num_attention_heads, args.hidden_act, args.attention_probs_dropout_prob,
+                                args.hidden_dropout_prob, args.initializer_range, args.max_seq_length)
     trainer = ItemAdjustmentTrainer(model, train_loader, eval_loader, args)
 
     log_path = os.path.join(args.output_dir, f'ItemAdjust-{args.data_name}-{args.model_idx}.txt')
