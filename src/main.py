@@ -141,17 +141,13 @@ def main():
     print("Using Cuda:", torch.cuda.is_available())
     args.data_file = args.data_dir + args.data_name + '.txt'
 
+    data_root = os.path.join(os.path.dirname(__file__), '..', 'data')
     if 'KuaiSAR' in args.data_file:
-        ucore = args.data_name.split('.')[0].split('/')[-1].split('-')[-2]
-        icore = args.data_name.split('.')[0].split('/')[-1].split('-')[-1]
-        args.data_file = f'/home/zwx/codes/SR/dataset/KuaiSAR/data/cleaned/ours-{ucore}-{icore}.txt'
-        print(f"KuaiSAR dataset detected. Updated data_file path to {args.data_file}")
+        args.data_file = os.path.join(data_root, 'KuaiSAR.txt')
     elif 'KuaiRec' in args.data_file:
-        args.data_file = '/home/zwx/codes/SR/dataset/KuaiRec/data/cleaned/ours-u5-i5.txt'
+        args.data_file = os.path.join(data_root, 'KuaiRec.txt')
     elif 'KuaiRand' in args.data_file:
-        args.data_file = '/home/zwx/codes/SR/dataset/KuaiRand-27K/data/cleaned/ours-u10-i10.txt'
-    elif 'TsinghuaU' in args.data_file:
-        args.data_file = '/home/zwx/codes/SR/dataset/TsinghuaU/data/cleaned/ours-u5-i5.txt'
+        args.data_file = os.path.join(data_root, 'KuaiRand.txt')
 
     user_seq, max_item, valid_rating_matrix, test_rating_matrix = \
         get_user_seqs(args.data_file)

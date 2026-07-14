@@ -382,8 +382,8 @@ def write_summary(outdir: str,
 
 def main():
     parser = argparse.ArgumentParser(description='Extract metrics from ticose.log and plot curves with best points marked.')
-    parser.add_argument('--log', type=str, default='/home/zwx/codes/SR/CoSeRec-change/src/KuaiRand-u10-i10-SIM-conf0.40.80.4-ui-3tsas-dropout-aligate.log', help='Path to log file')
-    parser.add_argument('--outdir', type=str, default='/home/zwx/codes/SR/CoSeRec-change/src/KuaiRand-u10-i10-SIM-conf0.40.80.4-ui-3tsas-dropout-aligate', help='Output directory for figures and summary')
+    parser.add_argument('--log', type=str, default='./sample.log', help='Path to log file')
+    parser.add_argument('--outdir', type=str, default='./plot_output', help='Output directory for figures and summary')
     parser.add_argument('--no-plot', action='store_true', help='Only parse and print summary; skip plotting (no matplotlib required)')
 
     args = parser.parse_args()

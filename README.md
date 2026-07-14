@@ -16,7 +16,7 @@ The repository ships with three cleaned datasets in `data/`:
 - `data/KuaiRand.txt`
 - `data/KuaiSAR.txt`
 
-These files are the inputs used by the current bash scripts under `src/`.
+These files are the inputs used by the current Python entry points under `src/`.
 
 ## Run
 
