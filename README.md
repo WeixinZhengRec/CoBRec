@@ -1,64 +1,38 @@
-# Introduction
-Contrastive Self-supervised Sequential Recommendation with Robust Augmentation (CoSeRec)
+# CoSeRec
 
-Model architecture:
+Contrastive Self-supervised Sequential Recommendation with Robust Augmentation.
 
-<img src="./img/framework.png" width="800">
-
-Data Augmentations:
-
-<img src="./img/augmentation.png" width="600">
-
-# Reference
-
-Please cite our paper if you use this code.
-
-```
-@article{liu2021contrastive,
-  title={Contrastive self-supervised sequential recommendation with robust augmentation},
-  author={Liu, Zhiwei and Chen, Yongjun and Li, Jia and Yu, Philip S and McAuley, Julian and Xiong, Caiming},
-  journal={arXiv preprint arXiv:2108.06479},
-  year={2021}
-}
-```
-
-# Implementation
 ## Requirements
 
-Python >= 3.7  
-Pytorch >= 1.2.0  
-tqdm == 4.26.0
+- Python >= 3.7
+- PyTorch >= 1.2.0
+- tqdm == 4.26.0
 
-## Datasets
+## Data
 
-Four prepared datasets are included in `data` folder.
+The repository ships with three cleaned datasets in `data/`:
 
-## Train Model
+- `data/KuaiRec.txt`
+- `data/KuaiRand.txt`
+- `data/KuaiSAR.txt`
 
-To train CoSeRec on `Sports_and_Outdoors` dataset, change to the `src` folder and run following command: 
+These files are the inputs used by the current bash scripts under `src/`.
 
-```
-bash sports.sh
-```
-You can train CoSeRec on Beauty or Yelp in a similar way.
+## Run
 
-The script will automatically train CoSeRec and save the best model found in validation set, and then evaluate on test set. You are expected to get following results after training:
+All commands should be launched from the `src/` directory.
 
-```
-'HIT@5': '0.0287', 'NDCG@5': '0.0194', 'HIT@10': '0.0437', 'NDCG@10': '0.0242', 'HIT@20': '0.0635', 'NDCG@20': '0.0292'
-```
+The three main dataset commands are:
 
+```bash
+python joint_main.py --data_name KuaiRec-u5-i5 --gpu_id 1 --max_seq_length 100 --cf_weight 0.03 --epochs 1000 --adj_stage1_epochs 250 --adj_weight 0.1 --gamma 0.5 --insert_rate 0.7 --substitute_rate 0.5 --insert_score_threshold 2 --substitute_score_threshold 2 --mask_score_threshold 2 --full_sort --use_item_adjustment --enable_watch_time_gate --augment_threshold 10 --do_eval
 
-## Evaluate Model
+python joint_main.py --data_name KuaiRand-u10-i10 --gpu_id 1 --max_seq_length 100 --cf_weight 0.03 --epochs 1000 --adj_stage1_epochs 250 --adj_weight 0.1 --gamma 0.4 --insert_rate 0.7 --substitute_rate 0.6 --insert_score_threshold 2 --substitute_score_threshold 2 --mask_score_threshold 2 --full_sort --use_item_adjustment --enable_watch_time_gate --augment_threshold 10 --do_eval
 
-You can directly evaluate a trained model on test set by running:
-
-```
-python main.py --data_name Sports_and_Outdoors --model_idx 0 --do_eval
+python joint_main.py --data_name KuaiSAR-u20-i20 --gpu_id 1 --max_seq_length 100 --cf_weight 0.03 --epochs 1000 --adj_stage1_epochs 250 --adj_weight 0.1 --gamma 0.8 --insert_rate 0.7 --substitute_rate 0.6 --insert_score_threshold 2 --substitute_score_threshold 2 --mask_score_threshold 2 --full_sort --use_item_adjustment --enable_watch_time_gate --augment_threshold 10 --do_eval
 ```
 
-We provide a model that trained on Sports_and_Games, Beauty, and Yelp in `./src/output` folder. Please feel free to test is out.
+## Evaluation
 
-# Acknowledgement
- - Transformer and training pipeline are implemented based on [S3-Rec](https://github.com/RUCAIBox/CIKM2020-S3Rec). Thanks them for providing efficient implementation.
+The training scripts save logs and checkpoints under the directories configured inside each shell script. Evaluation is handled by the corresponding Python entry points and the `--do_eval` flag in the launch scripts.
 
