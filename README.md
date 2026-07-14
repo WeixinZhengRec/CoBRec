@@ -34,5 +34,5 @@ python joint_main.py --data_name KuaiSAR-u20-i20 --gpu_id 1 --max_seq_length 100
 
 ## Evaluation
 
-The training scripts save logs and checkpoints under the directories configured inside each shell script. Evaluation is handled by the corresponding Python entry points and the `--do_eval` flag in the launch scripts.
+The Python entry points save logs and checkpoints under the directories configured in code. Evaluation is handled by the corresponding `--do_eval` flag.
 
