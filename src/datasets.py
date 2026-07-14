@@ -5,7 +5,18 @@ from typing import Dict, List, Tuple
 import torch
 from torch.utils.data import Dataset
 
-from data_augmentation import Crop, Mask, Reorder, Substitute, Insert, Random, CombinatorialEnumerate, debias_watch_times, normalize_watch_times
+from data_augmentation import (
+    Crop,
+    Mask,
+    Reorder,
+    Substitute,
+    Insert,
+    Random,
+    CombinatorialEnumerate,
+    debias_watch_times,
+    normalize_watch_times,
+    WATCH_TIME_PAD_VECTOR,
+)
 from utils import neg_sample, nCr, sequence_to_item_ids, sequence_to_watch_times
 import copy
 import numpy as np
@@ -16,30 +27,6 @@ NOISE_LABEL_TO_ID = {
     'insert': 1,
     'substitute': 2,
 }
-
-
-def _rank_times(watch_times: List[int]) -> List[int]:
-    """Map raw watch times to a dense rank list starting from 1.
-
-    When watch time is ``None`` we back off to the position index (1-based).
-    This keeps ids within a compact range suitable for embedding tables while
-    still preserving the relative order information encoded by timestamps.
-    """
-    if not watch_times:
-        return []
-    valid_values = [wt for wt in watch_times if wt is not None]
-    if not valid_values:
-        return [idx + 1 for idx in range(len(watch_times))]
-
-    unique_sorted = sorted(set(valid_values))
-    value_to_rank: Dict[int, int] = {value: rank + 1 for rank, value in enumerate(unique_sorted)}
-    ranked = []
-    for idx, wt in enumerate(watch_times):
-        if wt is None:
-            ranked.append(idx + 1)
-        else:
-            ranked.append(value_to_rank[wt])
-    return ranked
 
 
 def _pad_sequence(data: List[int], max_len: int, pad_value: int = 0) -> List[int]:
@@ -466,10 +453,11 @@ class RecWithContrastiveLearningDataset(Dataset):
         '''
         provides two positive samples given one sequence
         '''
+        wo_time_adaptive = getattr(self.args, 'wo_time_adaptive', False)
         augmented_seqs = []
         augmented_times = []
         for i in range(2):
-            augmented_input_ids, augmented_watch_times = self.base_transform(input_ids, input_watch_times, user_id=user_id)
+            augmented_input_ids, augmented_watch_times = self.base_transform(input_ids, input_watch_times, user_id=user_id, wo_time_adaptive=wo_time_adaptive)
             assert len(augmented_input_ids) == len(augmented_watch_times)
             scores = normalize_watch_times(
                 augmented_watch_times,
@@ -498,7 +486,7 @@ class RecWithContrastiveLearningDataset(Dataset):
 
             augmented_input_ids = augmented_input_ids[-self.max_len:] # 截取多余的部分
             scores = scores[-self.max_len:]
-            scores = [entry if entry is not None else [0.0, 0.0, 0.0] for entry in scores]
+            scores = [entry if entry is not None else WATCH_TIME_PAD_VECTOR[:] for entry in scores]
             cur_tensors = (
                 torch.tensor(augmented_input_ids, dtype=torch.long)
             )
@@ -518,30 +506,6 @@ class RecWithContrastiveLearningDataset(Dataset):
         else:
             prepared = [idx + 1 for idx in range(length)]
         return prepared
-
-    # def _normalize_watch_time_features(self, sequence, watch_times, user_id=None):
-    #     scale_factor = getattr(self.args, 'watch_time_scale', 2.0)
-    #     triple_scores = normalize_watch_times(
-    #         watch_times,
-    #         sequence=sequence,
-    #         scale_factor=scale_factor,
-    #         item_time_stats=self.item_time_stats,
-    #         user_time_stats=self.user_time_stats,
-    #         user_id=user_id,
-    #         global_time_stats=self.global_time_stats,
-    #     )
-
-    #     normalized = []
-    #     for idx, triple in enumerate(triple_scores):
-    #         if triple is None:
-    #             normalized.append([0.0, 0.0, 0.0])
-    #         else:
-    #             normalized.append(triple)
-
-    #     missing_indices = [idx for idx, triple in enumerate(triple_scores) if triple is None]
-    #     assert not missing_indices, f"Missing watch-time stats for items at positions: {missing_indices}"
-
-    #     return normalized
 
     def _test_data_augmentation(self, input_ids, input_watch_times, user_id=None):
         augmented_ids = list(input_ids)
@@ -596,23 +560,25 @@ class RecWithContrastiveLearningDataset(Dataset):
         #     user_id=user_id,
         #     global_time_stats=self.args.global_time_stats,
         # )
-        scores = [entry if entry is not None else [0.0, 0.0, 0.0] for entry in scores]
-        target_scores = normalize_watch_times(
-            target_watch_times,
-            sequence=target_pos,
-            item_time_stats=self.args.item_time_stats,
-            user_time_stats=self.args.user_time_stats,
-            user_id=user_id,
-            global_item_time_stats=self.args.global_item_time_stats,
-            global_user_time_stats=self.args.global_user_time_stats,
-            item_mean_bias_stats=self.args.item_mean_bias_stats,
-            user_mean_bias_stats=self.args.user_mean_bias_stats,
-            global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
-            global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
-        ) if target_watch_times is not None else []
-        target_scores = [entry if entry is not None else [0.0, 0.0, 0.0] for entry in target_scores]
+        pad_vector = WATCH_TIME_PAD_VECTOR[:]
+        scores = [entry if entry is not None else pad_vector for entry in scores]
+        # target_scores = normalize_watch_times(
+        #     target_watch_times,
+        #     sequence=target_pos,
+        #     item_time_stats=self.args.item_time_stats,
+        #     user_time_stats=self.args.user_time_stats,
+        #     user_id=user_id,
+        #     global_item_time_stats=self.args.global_item_time_stats,
+        #     global_user_time_stats=self.args.global_user_time_stats,
+        #     item_mean_bias_stats=self.args.item_mean_bias_stats,
+        #     user_mean_bias_stats=self.args.user_mean_bias_stats,
+        #     global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
+        #     global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
+        # ) if target_watch_times is not None else []
+        target_scores = [None] * len(target_pos)
+        target_scores = [entry if entry is not None else pad_vector[:] for entry in target_scores]
         if not target_scores:
-            target_scores = [[0.0, 0.0, 0.0] for _ in range(len(target_pos))]
+            target_scores = [pad_vector[:] for _ in range(len(target_pos))]
         target_neg = []
         seq_set = set(items)
         for _ in copied_input_ids:
@@ -620,7 +586,6 @@ class RecWithContrastiveLearningDataset(Dataset):
 
         pad_len = self.max_len - len(copied_input_ids)
         copied_input_ids = [0] * pad_len + copied_input_ids
-        pad_vector = [0.0, 0.0, 0.0]
         scores = [pad_vector[:] for _ in range(pad_len)] + scores
         target_scores = [pad_vector[:] for _ in range(pad_len)] + target_scores
         target_pos = [0] * pad_len + target_pos
@@ -768,6 +733,237 @@ class RecWithContrastiveLearningDataset(Dataset):
         return len(self.user_seq)
 
 
+class RecWithAdjustmentDataset(RecWithContrastiveLearningDataset):
+    """Joint dataset that yields rec/cl batches plus adjustment samples.
+
+    Adjustment samples are built from the same base sequence split as
+    recommendation to keep train/valid/test semantics aligned.
+    """
+
+    def __init__(self, args, user_seq, test_neg_items=None, data_type='train',
+                 similarity_model_type='offline', random_seed=None):
+        super().__init__(args, user_seq, test_neg_items=test_neg_items,
+                         data_type=data_type, similarity_model_type=similarity_model_type)
+        self.adj_noise_ratio = getattr(args, 'adj_noise_ratio', 0.15)
+        self.adj_insert_portion = getattr(args, 'adj_insert_portion', 0.5)
+        self.adj_substitute_keep_prob = getattr(args, 'adj_substitute_keep_prob', 0.2)
+        seed = random_seed if random_seed is not None else getattr(args, 'seed', 42)
+        self.random = random.Random(seed)
+
+    def set_stage(self, stage):
+        """Set the current training stage to control returned samples."""
+        self.stage = stage
+
+    def __getitem__(self, index):
+        user_id = index
+        items = self.user_seq[index]
+        watch_times = self.user_watch_times[index]
+
+        assert self.data_type in {"train", "valid", "test"}
+
+        if self.data_type == "train":
+            input_ids = items[:-3][-self.max_len:]
+            input_watch_times = watch_times[:-3][-self.max_len:] if watch_times else []
+            target_pos = items[1:-2][-self.max_len:]
+            target_watch_times = watch_times[1:-2][-self.max_len:] if watch_times else []
+            answer = [0]
+        elif self.data_type == 'valid':
+            input_ids = items[:-2][-self.max_len:]
+            target_pos = items[1:-1][-self.max_len:]
+            input_watch_times = watch_times[:-2][-self.max_len:] if watch_times else []
+            target_watch_times = watch_times[1:-1][-self.max_len:] if watch_times else []
+            answer = [items[-2]]
+        else:
+            input_ids = items[:-1][-self.max_len:]
+            target_pos = items[1:][-self.max_len:]
+            input_watch_times = watch_times[:-1][-self.max_len:] if watch_times else []
+            target_watch_times = watch_times[1:][-self.max_len:] if watch_times else []
+            answer = [items[-1]]
+
+        adj_sample = self._build_adjustment_sample(index, input_ids, input_watch_times)
+
+        cur_rec_tensors = self._data_sample_rec_task(
+            user_id, items, input_ids, target_pos, answer, index, input_watch_times, target_watch_times
+        )
+        if self.data_type == "train" and self.stage != 'adjustment':
+            cf_tensors_list = []
+            total_augmentaion_pairs = nCr(self.n_views, 2)
+            for _ in range(total_augmentaion_pairs):
+                cf_tensors_list.append(self._one_pair_data_augmentation(user_id, input_ids, input_watch_times))
+
+            return (cur_rec_tensors, cf_tensors_list, adj_sample)
+        return (cur_rec_tensors, adj_sample)
+
+    def _build_adjustment_sample(self, index, items, watch_times):
+        if not items:
+            items = [0]
+            watch_times = [None]
+
+        noise_items, noise_times, noise_labels, positive_items, positive_times = \
+            self._build_noise_sequence(items, watch_times)
+
+        original_scores = self._normalize_watch_times(watch_times, items, index)
+        noise_scores = self._normalize_watch_times(noise_times, noise_items, index)
+
+        original_items_padded = torch.tensor(_pad_sequence(items, self.max_len), dtype=torch.long)
+        noise_items_padded = torch.tensor(_pad_sequence(noise_items, self.max_len), dtype=torch.long)
+
+        pad_vector = WATCH_TIME_PAD_VECTOR[:]
+        original_time_ids = torch.tensor(_pad_list(original_scores, self.max_len, pad_vector), dtype=torch.float)
+        noise_time_ids = torch.tensor(_pad_list(noise_scores, self.max_len, pad_vector), dtype=torch.float)
+
+        positive_items_padded = torch.tensor(_pad_sequence(positive_items, self.max_len), dtype=torch.long)
+        positive_times_padded = torch.tensor(_pad_list(positive_times, self.max_len, 0.0), dtype=torch.float)
+
+        noise_labels_padded = _pad_sequence(noise_labels, self.max_len, NOISE_LABEL_TO_ID['norm'])
+        noise_mask = [1 if label != NOISE_LABEL_TO_ID['norm'] else 0 for label in noise_labels_padded]
+
+        noise_labels_tensor = torch.tensor(noise_labels_padded, dtype=torch.long)
+        noise_mask_tensor = torch.tensor(noise_mask, dtype=torch.float)
+
+        return {
+            'original_items': original_items_padded,
+            'noise_items': noise_items_padded,
+            'original_time_ids': original_time_ids,
+            'noise_time_ids': noise_time_ids,
+            'positive_items': positive_items_padded,
+            'positive_times': positive_times_padded,
+            'noise_labels': noise_labels_tensor,
+            'noise_mask': noise_mask_tensor,
+        }
+
+    def _normalize_watch_times(self, watch_times, sequence, user_id):
+        if not watch_times:
+            return []
+        if not any(wt is not None for wt in watch_times):
+            return [WATCH_TIME_PAD_VECTOR[:] for _ in watch_times]
+        scores = normalize_watch_times(
+            watch_times,
+            sequence=sequence,
+            item_time_stats=self.args.item_time_stats,
+            user_time_stats=self.args.user_time_stats,
+            user_id=user_id,
+            global_item_time_stats=self.args.global_item_time_stats,
+            global_user_time_stats=self.args.global_user_time_stats,
+            item_mean_bias_stats=self.args.item_mean_bias_stats,
+            user_mean_bias_stats=self.args.user_mean_bias_stats,
+            global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
+            global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
+        )
+        return [entry if entry is not None else WATCH_TIME_PAD_VECTOR[:] for entry in scores]
+
+    def _build_noise_sequence(self, items: List[int], watch_times: List[int]) -> Tuple[List[int], List[int], List[int], List[int], List[float]]:
+        """为物品调整训练构造带噪序列。
+
+        该函数通过对随机选中的位置执行两类操作来生成输入序列的噪声副本：
+        插入式（用相邻物品替换）与替换式（用随机物品替换，可能按概率保留原物品）。
+        对每个被选为噪声的位置，会记录其原始（正样本）物品与观看时长，并标注噪声类型。
+
+        参数：
+            items (List[int]): 原始物品 id 序列（整数 > 0）。
+            watch_times (List[int]): 对应的观看时长（可能为空或包含 None）。长度应与 items 匹配或为假值。
+
+        返回：
+            包含五个列表的元组，每个列表长度均为 len(items)：
+            - noise_items (List[int]): 应用噪声后的物品序列。
+            - noise_times (List[int]): 噪声序列的观看时长（与物品编辑一致复制/修改）。
+              若输入 watch_times 为假值，则返回空列表。
+            - noise_labels (List[int]): 位置级标签 id，取值为 NOISE_LABEL_TO_ID['norm']（未变）、
+              'insert'（邻居插入替换）或 'substitute'（随机替换）。
+            - positive_items (List[int]): 被选为噪声的位置的原始物品；未选位置为 0。
+            - positive_times (List[float]): 被选为噪声的位置的原始观看时长；未选位置为 0.0。
+              若原始观看时长为 None，则使用默认顺序值（pos+1）作为 float。
+
+        行为与参数由实例属性控制：
+            - self.adj_noise_ratio: 需要扰动的位置比例（至少 1 个）。
+            - self.adj_insert_portion: 对选中位置执行“插入式”操作的概率（相对于替换）。
+            - self.adj_substitute_keep_prob: 执行替换时保留原物品的概率（即不改变）。
+            - self.random: 用于打乱/抽样的随机数发生器；设定种子可复现。
+
+        备注：
+            - 序列长度为 0 时，直接返回初始化的容器。
+            - “插入式”操作：若长度 > 1，则选择左/右相邻作为替换；否则保留原物品。
+            - “替换式”操作：通过 _sample_random_item(exclude={original_item}) 采样随机物品。
+              若多次尝试仍无法避开排除项，将在该辅助函数内使用回退的确定性选择。
+        """
+        length = len(items)
+        noise_items = list(items)
+        noise_times = list(watch_times)
+        noise_labels = [NOISE_LABEL_TO_ID['norm']] * length
+        positive_items = [0] * length
+        positive_times = [0.0] * length
+
+        if length == 0:
+            return noise_items, noise_times, noise_labels, positive_items, positive_times
+
+        total_noise = max(1, int(round(length * self.adj_noise_ratio)))
+        total_noise = min(total_noise, length)
+
+        noise_positions = list(range(length))
+        self.random.shuffle(noise_positions)
+        noise_positions = noise_positions[:total_noise]
+
+        for pos in noise_positions:
+            original_item = items[pos]
+            positive_items[pos] = original_item
+            original_time = watch_times[pos] if watch_times else None
+            positive_times[pos] = float(original_time if original_time is not None else pos + 1)
+
+            op_rand = self.random.random()
+            if op_rand < self.adj_insert_portion:
+                if length > 1:
+                    neighbor_candidates = []
+                    if pos - 1 >= 0:
+                        neighbor_candidates.append(pos - 1)
+                    if pos + 1 < length:
+                        neighbor_candidates.append(pos + 1)
+                    source_idx = self.random.choice(neighbor_candidates) if neighbor_candidates else pos
+                    noise_items[pos] = items[source_idx]
+                    if noise_times:
+                        noise_times[pos] = watch_times[source_idx]
+                else:
+                    noise_items[pos] = original_item
+                noise_labels[pos] = NOISE_LABEL_TO_ID['insert']
+            else:
+                replace = self.random.random() > self.adj_substitute_keep_prob
+                if replace:
+                    noise_items[pos] = self._sample_random_item(exclude={original_item})
+                else:
+                    noise_items[pos] = original_item
+                noise_labels[pos] = NOISE_LABEL_TO_ID['substitute']
+
+        return noise_items, noise_times, noise_labels, positive_items, positive_times
+
+    def _sample_random_item(self, exclude: set) -> int:
+        """Sample a random item id within valid range, avoiding excluded ids.
+
+        The function selects an integer uniformly from [1, item_size-2]. It
+        retries up to 10 times to avoid any id in the `exclude` set. If after
+        retries the sampled id is still in `exclude`, a deterministic fallback
+        is chosen based on popping an element from `exclude` and offsetting it.
+
+        Args:
+            exclude (set): set of item ids to avoid (e.g. the original item id).
+
+        Returns:
+            int: an item id guaranteed (with high probability) not in `exclude`.
+        """
+        low = 1
+        high = self.args.item_size - 2
+        if high < low:
+            return low
+        item = self.random.randint(low, high)
+        attempts = 0
+        while item in exclude and attempts < 10:
+            item = self.random.randint(low, high)
+            attempts += 1
+        if item in exclude:
+            item = (exclude.pop() + 1) % (high + 1)
+            if item == 0:
+                item = 1
+        return item
+
+
 class ItemAdjustmentDataset(Dataset):
     """Dataset that generates reverse-noise sequences for item refinement.
 
@@ -794,6 +990,22 @@ class ItemAdjustmentDataset(Dataset):
         self.insert_portion = max(0.0, min(1.0, insert_portion))
         self.substitute_keep_prob = max(0.0, min(1.0, substitute_keep_prob))
         self.random = random.Random(random_seed)
+        if not hasattr(self.args, 'item_time_stats'):
+            self.args.item_time_stats = None
+        if not hasattr(self.args, 'user_time_stats'):
+            self.args.user_time_stats = {}
+        if not hasattr(self.args, 'global_item_time_stats'):
+            self.args.global_item_time_stats = {'mean': 0.0, 'std': 1.0}
+        if not hasattr(self.args, 'global_user_time_stats'):
+            self.args.global_user_time_stats = {'mean': 0.0, 'std': 1.0}
+        if not hasattr(self.args, 'item_mean_bias_stats'):
+            self.args.item_mean_bias_stats = {}
+        if not hasattr(self.args, 'user_mean_bias_stats'):
+            self.args.user_mean_bias_stats = {}
+        if not hasattr(self.args, 'global_item_mean_bias_stats'):
+            self.args.global_item_mean_bias_stats = {'mean': 0.0, 'std': 1.0}
+        if not hasattr(self.args, 'global_user_mean_bias_stats'):
+            self.args.global_user_mean_bias_stats = {'mean': 0.0, 'std': 1.0}
 
     def __len__(self) -> int:
         return len(self.user_seq)
@@ -822,14 +1034,15 @@ class ItemAdjustmentDataset(Dataset):
         noise_items, noise_times, noise_labels, positive_items, positive_times = \
             self._build_noise_sequence(base_items, base_times)
 
-        time_ids = _rank_times(base_times)
-        noise_time_ids = _rank_times(noise_times)
+        original_scores = self._normalize_watch_times(base_times, base_items, index)
+        noise_scores = self._normalize_watch_times(noise_times, noise_items, index)
 
         original_items_padded = torch.tensor(_pad_sequence(base_items, self.max_len), dtype=torch.long)
         noise_items_padded = torch.tensor(_pad_sequence(noise_items, self.max_len), dtype=torch.long)
 
-        original_time_ids = torch.tensor(_pad_sequence(time_ids, self.max_len), dtype=torch.long)
-        noise_time_ids = torch.tensor(_pad_sequence(noise_time_ids, self.max_len), dtype=torch.long)
+        pad_vector = WATCH_TIME_PAD_VECTOR[:]
+        original_time_ids = torch.tensor(_pad_list(original_scores, self.max_len, pad_vector), dtype=torch.float)
+        noise_time_ids = torch.tensor(_pad_list(noise_scores, self.max_len, pad_vector), dtype=torch.float)
 
         positive_items_padded = torch.tensor(_pad_sequence(positive_items, self.max_len), dtype=torch.long)
         positive_times_padded = torch.tensor(_pad_list(positive_times, self.max_len, 0.0), dtype=torch.float)
@@ -851,6 +1064,27 @@ class ItemAdjustmentDataset(Dataset):
             'noise_mask': noise_mask_tensor,
         }
         return sample
+
+    def _normalize_watch_times(self, watch_times, sequence, user_id):
+        if not watch_times:
+            return []
+        pad_vector = WATCH_TIME_PAD_VECTOR[:]
+        if not any(wt is not None for wt in watch_times):
+            return [pad_vector[:] for _ in watch_times]
+        scores = normalize_watch_times(
+            watch_times,
+            sequence=sequence,
+            item_time_stats=self.args.item_time_stats,
+            user_time_stats=self.args.user_time_stats,
+            user_id=user_id,
+            global_item_time_stats=self.args.global_item_time_stats,
+            global_user_time_stats=self.args.global_user_time_stats,
+            item_mean_bias_stats=self.args.item_mean_bias_stats,
+            user_mean_bias_stats=self.args.user_mean_bias_stats,
+            global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
+            global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
+        )
+        return [entry if entry is not None else pad_vector[:] for entry in scores]
 
     def _build_noise_sequence(self, items: List[int], watch_times: List[int]) -> Tuple[List[int], List[int], List[int], List[int], List[float]]:
         length = len(items)

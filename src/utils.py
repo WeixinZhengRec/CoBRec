@@ -298,6 +298,24 @@ def recall_at_k(actual, predicted, topk):
     return sum_recall / true_users
 
 
+def mrr_at_k(actual, predicted, topk):
+    sum_mrr = 0.0
+    num_users = len(predicted)
+    true_users = 0
+    for i in range(num_users):
+        act_set = set(actual[i])
+        if len(act_set) == 0:
+            continue
+        true_users += 1
+        for rank, item in enumerate(predicted[i][:topk]):
+            if item in act_set:
+                sum_mrr += 1.0 / (rank + 1.0)
+                break
+    if true_users == 0:
+        return 0.0
+    return sum_mrr / true_users
+
+
 def apk(actual, predicted, k=10):
     """
     Computes the average precision at k.

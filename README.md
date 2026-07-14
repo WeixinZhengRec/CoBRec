@@ -1,8 +1,6 @@
 # Introduction
 Contrastive Self-supervised Sequential Recommendation with Robust Augmentation (CoSeRec)
 
-Source code for paper: [Contrastive Self-supervised Sequential Recommendation with Robust Augmentation](https://arxiv.org/pdf/2108.06479.pdf)
-
 Model architecture:
 
 <img src="./img/framework.png" width="800">

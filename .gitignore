@@ -1,8 +1,57 @@
-src/__pycache__/
+# Editor / local tooling
+.claude/
+.github/
+.idea/
 .vscode/
-src/BERT4Rec-VAE-Pytorch/
-src/BERT4Rec/
-src/**/*.log
+.DS_Store
+Thumbs.db
+
+# Python cache / virtualenv
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# Text artifacts
+*.txt
+
+# Markdown documents
+*.md
+!README.md
+
+# Local datasets and generated artifacts
 data/*
-src/output/*
+!data/KuaiRec.txt
+!data/KuaiRand.txt
+!data/KuaiSAR.txt
+output/
+visual/
+plots/
+plots-kuai/
+dist/
+src/output/
+src/visual/
+src/plots/
+src/plots-kuai/
+src/*.log
+src/**/*.log
 src/**/*.png
+src/**/*.json
+src/**/*.pkl
+src/**/*.pt
+src/**/*.pth
+
+# Experiment directories under src
+src/*/
+awesome-ai-research-writing/

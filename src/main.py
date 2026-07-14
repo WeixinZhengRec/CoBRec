@@ -63,7 +63,7 @@ def main():
                         SI, SIM, SIR, SIC, SIMR, SIMC, SIRC, SIMRC.")
     parser.add_argument('--use_item_adjustment', action='store_true', \
                         help="Load ItemAdjustmentModel to refine noise tokens during insert/substitute augmentations.")
-    parser.add_argument("--tao", type=float, default=0.2, help="crop ratio for crop operator")
+    parser.add_argument("--tao", type=float, default=0.6, help="crop ratio for crop operator")
     parser.add_argument("--gamma", type=float, default=0.7, help="mask ratio for mask operator") # 0.7 0.5
     parser.add_argument("--beta", type=float, default=0.2, help="reorder ratio for reorder operator") # 0.2
     parser.add_argument("--substitute_rate", type=float, default=0.5, \
@@ -107,6 +107,14 @@ def main():
                         help="weight of contrastive learning task")
     parser.add_argument("--rec_weight", type=float, default=1.0, \
                         help="weight of contrastive learning task")
+    parser.add_argument("--rec_loss_type", type=str, default="ce", choices=["bce", "ce"],
+                        help="recommendation loss type: sampled BCE or full-table CE")
+    parser.add_argument('--use_dynamic_cf_weight', action='store_true',
+                        help='Use half-sine cf_weight schedule peaking at cf_peak_epoch and decaying to 0 at 2*cf_peak_epoch.')
+    parser.add_argument('--cf_peak_epoch', type=int, default=80,
+                        help='Peak epoch of dynamic cf_weight schedule (half-sine).')
+    parser.add_argument('--cf_peak_weight', type=float, default=-1.0,
+                        help='Peak cf_weight for dynamic schedule; <=0 means using --cf_weight as peak.')
     
     # 消融实验
     parser.add_argument("--enable_time_model", action='store_true', \
@@ -142,6 +150,8 @@ def main():
         args.data_file = '/home/zwx/codes/SR/dataset/KuaiRec/data/cleaned/ours-u5-i5.txt'
     elif 'KuaiRand' in args.data_file:
         args.data_file = '/home/zwx/codes/SR/dataset/KuaiRand-27K/data/cleaned/ours-u10-i10.txt'
+    elif 'TsinghuaU' in args.data_file:
+        args.data_file = '/home/zwx/codes/SR/dataset/TsinghuaU/data/cleaned/ours-u5-i5.txt'
 
     user_seq, max_item, valid_rating_matrix, test_rating_matrix = \
         get_user_seqs(args.data_file)
@@ -249,8 +259,8 @@ def main():
             trainer.train(epoch)
             # evaluate on NDCG@20
             scores, _ = trainer.valid(epoch, full_sort=args.full_sort)
-            early_stopping(np.array(scores[3:4]), trainer.model) # 原来是NDCG@20，改成NDCG@10
-            print('temperature:', trainer.model.log_temperature.item())
+            early_stopping(np.array(scores[4:5]), trainer.model) # 原来是NDCG@20，改成NDCG@10
+            # print('temperature:', trainer.model.log_temperature.item())
             if early_stopping.early_stop:
                 print("Early stopping")
                 break

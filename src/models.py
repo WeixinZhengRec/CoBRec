@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import  math
+from typing import Optional
 import os
 import pickle
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import torch.nn as nn
 
 from modules import Encoder, LayerNorm
 from utils import parse_item_token
+from data_augmentation import normalize_watch_times, WATCH_TIME_PAD_VECTOR
 
 try:
     import gensim  # type: ignore
@@ -71,25 +73,48 @@ class MultiScaleTemporalConvGate(nn.Module):
 class SASRecModel(nn.Module):
     def __init__(self, args):
         super(SASRecModel, self).__init__()
-        self.base_watch_time_dim = getattr(args, 'watch_time_dim', 3)
+        self.base_watch_time_dim = getattr(args, 'watch_time_dim', 4)
         args.watch_time_dim = self.base_watch_time_dim
         if getattr(args, 'enable_diff_time_model', False):
             args.watch_time_dim = self.base_watch_time_dim * 3
         self.item_embeddings = nn.Embedding(args.item_size, args.hidden_size, padding_idx=0)
         self.position_embeddings = nn.Embedding(args.max_seq_length, args.hidden_size)
-        self.item_encoder = Encoder(args)
+        total_layers = args.num_hidden_layers
+        shared_layers = max(total_layers - 1, 1)
+        self.item_encoder = Encoder(
+            num_hidden_layers=shared_layers,
+            hidden_size=args.hidden_size,
+            num_attention_heads=args.num_attention_heads,
+            attention_probs_dropout_prob=args.attention_probs_dropout_prob,
+            hidden_dropout_prob=args.hidden_dropout_prob,
+            hidden_act=args.hidden_act,
+            enable_watch_time_gate=getattr(args, 'enable_watch_time_gate', False),
+            max_seq_length=args.max_seq_length,
+            watch_time_dim=args.watch_time_dim,
+        )
+        self.rec_head = None
+        if total_layers > 1:
+            self.rec_head = Encoder(
+                num_hidden_layers=1,
+                hidden_size=args.hidden_size,
+                num_attention_heads=args.num_attention_heads,
+                attention_probs_dropout_prob=args.attention_probs_dropout_prob,
+                hidden_dropout_prob=args.hidden_dropout_prob,
+                hidden_act=args.hidden_act,
+                # enable_watch_time_gate=getattr(args, 'enable_watch_time_gate', False),
+                enable_watch_time_gate=False,
+                max_seq_length=args.max_seq_length,
+                watch_time_dim=args.watch_time_dim,
+            )
         self.LayerNorm = LayerNorm(args.hidden_size, eps=1e-12)
         self.dropout = nn.Dropout(args.hidden_dropout_prob)
         # (user_score, item_score, fused_score)
-        self.watch_time_dropout = nn.Dropout(0.1) # 丢弃部分watch-time信息，增强鲁棒性
-        # self.temperature = nn.Parameter(torch.tensor(2.0))
-        self.log_temperature = nn.Parameter(torch.log(torch.tensor(2.0)))
+        self.watch_time_dropout = nn.Dropout(args.watch_time_dropout_prob) # 丢弃部分watch-time信息，增强鲁棒性
         if args.enable_time_model:
             # self.watch_time_embedding = MultiScaleTemporalConvGate(seq_len=args.max_seq_length, channel_size=args.watch_time_dim)
             self.watch_time_embedding = nn.Sequential(
                 # nn.LayerNorm(args.watch_time_dim, eps=1e-12), # 应该放Linear后,因为输入分布不一样
                 nn.Linear(args.watch_time_dim, args.hidden_size),
-                # nn.ReLU(),
                 nn.GELU(),
                 nn.Linear(args.hidden_size, args.hidden_size),
             )
@@ -121,6 +146,21 @@ class SASRecModel(nn.Module):
 
         return torch.cat([watch_times, diff1, diff2], dim=-1)
 
+    def _prepare_watch_time_features(self, watch_times, input_ids):
+        if watch_times is None:
+            return None
+
+        normalized_watch_times = watch_times.to(dtype=next(self.parameters()).dtype)
+        if getattr(self.args, 'wo_wcs_cgae', False):
+            valid_mask = (input_ids > 0).unsqueeze(-1).to(normalized_watch_times.dtype)
+            normalized_watch_times = torch.full_like(normalized_watch_times, 0.5) * valid_mask
+            return self._build_diff_features(normalized_watch_times, input_ids)
+
+        normalized_watch_times = self._build_diff_features(normalized_watch_times, input_ids)
+        if hasattr(self, 'watch_time_dropout'):
+            normalized_watch_times = self.watch_time_dropout(normalized_watch_times)
+        return normalized_watch_times
+
 
     # Positional Embedding
     def add_position_embedding(self, sequence, watch_times=None):
@@ -149,33 +189,34 @@ class SASRecModel(nn.Module):
         return sequence_emb
 
     # model same as SASRec
-    def transformer_encoder(self, input_ids, watch_times=None, ret_scores=False):
+    def transformer_encoder(self, input_ids, watch_times=None, ret_scores=False, extended_attention_mask=None, is_adjustment=False):
+        if extended_attention_mask is None:
+            attention_mask = (input_ids > 0).long()
+            extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2) # torch.int64
+            max_len = attention_mask.size(-1)
+            attn_shape = (1, max_len, max_len)
+            subsequent_mask = torch.triu(torch.ones(attn_shape), diagonal=1) # torch.uint8
+            subsequent_mask = (subsequent_mask == 0).unsqueeze(1)
+            subsequent_mask = subsequent_mask.long()
 
-        attention_mask = (input_ids > 0).long()
-        extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2) # torch.int64
-        max_len = attention_mask.size(-1)
-        attn_shape = (1, max_len, max_len)
-        subsequent_mask = torch.triu(torch.ones(attn_shape), diagonal=1) # torch.uint8
-        subsequent_mask = (subsequent_mask == 0).unsqueeze(1)
-        subsequent_mask = subsequent_mask.long()
+            if self.args.cuda_condition:
+                subsequent_mask = subsequent_mask.cuda()
 
-        if self.args.cuda_condition:
-            subsequent_mask = subsequent_mask.cuda()
-
-        extended_attention_mask = extended_attention_mask * subsequent_mask
-        extended_attention_mask = extended_attention_mask.to(dtype=next(self.parameters()).dtype) # fp16 compatibility
-        extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
+            extended_attention_mask = extended_attention_mask * subsequent_mask
+            extended_attention_mask = extended_attention_mask.to(dtype=next(self.parameters()).dtype) # fp16 compatibility
+            extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
 
         normalized_watch_times = None
         if self.args.enable_time_model or self.args.enable_watch_time_gate:
             normalized_watch_times = watch_times.to(dtype=next(self.parameters()).dtype)
             normalized_watch_times = self._build_diff_features(normalized_watch_times, input_ids)
-            normalized_watch_times = self.watch_time_dropout(normalized_watch_times)
+            if hasattr(self, 'watch_time_dropout'):
+                normalized_watch_times = self.watch_time_dropout(normalized_watch_times)
 
         sequence_emb = self.add_position_embedding(input_ids, normalized_watch_times)
 
         if ret_scores:
-            item_encoded_layers, gate_score = self.item_encoder(
+            shared_layers, gate_score = self.item_encoder(
                 sequence_emb,
                 extended_attention_mask,
                 output_all_encoded_layers=True,
@@ -183,14 +224,25 @@ class SASRecModel(nn.Module):
                 ret_score=True,
             )
         else:
-            item_encoded_layers = self.item_encoder(
+            shared_layers = self.item_encoder(
                 sequence_emb,
                 extended_attention_mask,
                 output_all_encoded_layers=True,
                 watch_times=normalized_watch_times,
             )
+            gate_score = None
 
-        sequence_output = item_encoded_layers[-1] # 奇怪，因为output_all_encoded_layers是True所以-1是取最后一层的所有item（但是有的没有意义）
+        shared_output = shared_layers[-1]
+        if is_adjustment or self.rec_head is None:
+            sequence_output = shared_output
+        else:
+            rec_layers = self.rec_head(
+                shared_output,
+                extended_attention_mask,
+                output_all_encoded_layers=True,
+                watch_times=normalized_watch_times,
+            )
+            sequence_output = rec_layers[-1]
         if ret_scores:
             return sequence_output, gate_score
         return sequence_output
@@ -232,7 +284,17 @@ class ItemAdjustmentModel(nn.Module):
         self.item_embeddings = nn.Embedding(args.item_size, args.hidden_size, padding_idx=0)
         self.position_embeddings = nn.Embedding(args.max_seq_length, args.hidden_size)
         # self.time_embeddings = nn.Embedding(args.max_seq_length + 2, args.hidden_size, padding_idx=0)
-        self.encoder = Encoder(args)
+        self.encoder = Encoder(
+            num_hidden_layers=args.num_hidden_layers,
+            hidden_size=args.hidden_size,
+            num_attention_heads=args.num_attention_heads,
+            attention_probs_dropout_prob=args.attention_probs_dropout_prob,
+            hidden_dropout_prob=args.hidden_dropout_prob,
+            hidden_act=args.hidden_act,
+            enable_watch_time_gate=getattr(args, 'enable_watch_time_gate', False),
+            max_seq_length=args.max_seq_length,
+            watch_time_dim=getattr(args, 'watch_time_dim', 3),
+        )
         self.LayerNorm = LayerNorm(args.hidden_size, eps=1e-12)
         self.dropout = nn.Dropout(args.hidden_dropout_prob)
         self.output_bias = nn.Parameter(torch.zeros(args.item_size))
@@ -273,6 +335,159 @@ class ItemAdjustmentModel(nn.Module):
             module.weight.data.fill_(1.0)
         if isinstance(module, nn.Linear) and module.bias is not None:
             module.bias.data.zero_()
+
+
+class SASRecWithAdjustmentModel(SASRecModel):
+    """SASRec model with a shared adjustment head.
+
+    Shares item/position embeddings and encoder between recommendation and
+    adjustment tasks. The adjustment path uses a full attention mask.
+    """
+
+    def __init__(self, args):
+        super().__init__(args)
+        # self.adj_head = nn.Sequential(
+        #     nn.Linear(args.hidden_size, args.hidden_size * 4),
+        #     nn.GELU(),
+        #     nn.Dropout(args.hidden_dropout_prob),
+        #     nn.Linear(args.hidden_size * 4, args.hidden_size),
+        #     nn.LayerNorm(args.hidden_size, eps=1e-12),
+        # )
+        self.args = args
+        if args.use_item_adjustment:
+            self.adj_head = Encoder(
+                num_hidden_layers=1,
+                hidden_size=self.args.hidden_size,
+                num_attention_heads=self.args.num_attention_heads,
+                attention_probs_dropout_prob=self.args.attention_probs_dropout_prob,
+                hidden_dropout_prob=self.args.hidden_dropout_prob,
+                hidden_act=self.args.hidden_act,
+                # enable_watch_time_gate=getattr(self.args, 'enable_watch_time_gate', False),
+                enable_watch_time_gate=False,
+                max_seq_length=self.args.max_seq_length,
+                watch_time_dim=getattr(self.args, 'watch_time_dim', 3),
+            )
+            self.adj_head.apply(self.init_weights)
+        else:
+            self.adj_head = None
+
+    def init_weights(self, module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            module.weight.data.normal_(mean=0.0, std=self.args.initializer_range)
+        elif isinstance(module, LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(1.0)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            module.bias.data.zero_()
+
+    @torch.no_grad()
+    def _apply_item_adjustment_model(self, user_id, sequence, watch_times, noise_positions):
+        if not noise_positions:
+            return sequence
+        pad_vector = WATCH_TIME_PAD_VECTOR[:]
+        max_seq_length = self.args.max_seq_length
+        seq_length = len(sequence)
+        times = list(watch_times) if watch_times is not None else [None] * seq_length
+        if len(times) < seq_length:
+            times.extend([None] * (seq_length - len(times)))
+        elif len(times) > seq_length:
+            times = times[:seq_length]
+        start_idx = max(seq_length - max_seq_length, 0)
+
+        clipped_sequence = list(sequence[start_idx:]) if seq_length > start_idx else []
+        clipped_times = list(times[start_idx:]) if times else []
+
+        effective_noise_positions = []
+        original_noise_positions = []
+        for pos in noise_positions:
+            if pos < 0 or pos >= seq_length:
+                continue
+            if pos < start_idx:
+                continue
+            original_noise_positions.append(pos)
+            effective_noise_positions.append(pos - start_idx)
+
+        if not effective_noise_positions:
+            return sequence
+        
+        if clipped_times and any(wt is not None for wt in clipped_times):
+            time_scores = normalize_watch_times(
+                clipped_times,
+                sequence=clipped_sequence,
+                user_id=user_id,
+                item_time_stats=getattr(self.args, 'item_time_stats', None),
+                user_time_stats=getattr(self.args, 'user_time_stats', {}),
+                global_item_time_stats=getattr(self.args, 'global_item_time_stats', {'mean': 0.0, 'std': 1.0}),
+                global_user_time_stats=getattr(self.args, 'global_user_time_stats', {'mean': 0.0, 'std': 1.0}),
+                item_mean_bias_stats=getattr(self.args, 'item_mean_bias_stats', {}),
+                user_mean_bias_stats=getattr(self.args, 'user_mean_bias_stats', {}),
+                global_item_mean_bias_stats=getattr(self.args, 'global_item_mean_bias_stats', {'mean': 0.0, 'std': 1.0}),
+                global_user_mean_bias_stats=getattr(self.args, 'global_user_mean_bias_stats', {'mean': 0.0, 'std': 1.0}),
+            )
+            time_scores = [entry if entry is not None else pad_vector[:] for entry in time_scores]
+        else:
+            time_scores = [pad_vector[:] for _ in clipped_sequence]
+
+        pad_len = max_seq_length - len(clipped_sequence)
+        if pad_len > 0:
+            clipped_sequence = [0] * pad_len + clipped_sequence
+            time_scores = [pad_vector[:] for _ in range(pad_len)] + time_scores
+
+        device = next(self.parameters()).device
+        input_tensor = torch.tensor(clipped_sequence, dtype=torch.long, device=device).unsqueeze(0)
+        clipped_times_tensor = torch.tensor(time_scores, dtype=torch.float, device=device).unsqueeze(0)
+
+        was_training = self.training
+        self.eval()
+        encoded = self(input_tensor, watch_times=clipped_times_tensor)
+        logits = self.get_logits(encoded).squeeze(0)
+        if was_training:
+            self.train()
+
+        index_tensor = torch.tensor(effective_noise_positions, dtype=torch.long, device=device)
+        selected_logits = logits.index_select(0, index_tensor)
+        predictions = torch.argmax(selected_logits, dim=-1).tolist()
+
+        for pos, new_item in zip(original_noise_positions, predictions):
+            sequence[pos] = int(new_item)
+
+        return sequence
+
+    def forward(self, input_ids: torch.Tensor, watch_times: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Adjustment forward for compatibility with item adjustment utilities."""
+        return self.adjustment_forward(input_ids, watch_times)
+
+    def adjustment_forward(self, input_ids: torch.Tensor, watch_times: Optional[torch.Tensor] = None) -> torch.Tensor:
+        attention_mask = (input_ids > 0).long()
+        extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+        extended_attention_mask = (1.0 - extended_attention_mask) * -10000.0
+
+        return self.adj_encoder(input_ids, watch_times, extended_attention_mask=extended_attention_mask)
+    
+    def adj_encoder(self, input_ids: torch.Tensor, watch_times: Optional[torch.Tensor] = None, extended_attention_mask=None) -> torch.Tensor:
+        normalized_watch_times = None
+        if self.args.enable_time_model or self.args.enable_watch_time_gate:
+            normalized_watch_times = self._prepare_watch_time_features(watch_times, input_ids)
+
+        sequence_emb = self.add_position_embedding(input_ids, normalized_watch_times)
+
+        item_encoded_layers = self.item_encoder(
+            sequence_emb,
+            extended_attention_mask,
+            output_all_encoded_layers=True,
+            watch_times=normalized_watch_times,
+        )
+
+        sequence_output = item_encoded_layers[-1]
+        if self.rec_head is None:
+            return sequence_output
+        sequence_output = self.adj_head(sequence_output, extended_attention_mask, output_all_encoded_layers=True, watch_times=normalized_watch_times)
+        return sequence_output[-1]
+
+    def get_logits(self, sequence_output: torch.Tensor) -> torch.Tensor:
+        if hasattr(self, 'adjustment_output_bias'):
+            return torch.matmul(sequence_output, self.item_embeddings.weight.transpose(0, 1)) + self.adjustment_output_bias
+        return torch.matmul(sequence_output, self.item_embeddings.weight.transpose(0, 1))
 
 class OnlineItemSimilarity:
 

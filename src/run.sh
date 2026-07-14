@@ -17,6 +17,7 @@
 dataset='KuaiRand-u10-i10'
 dataset='KuaiRec-u5-i5'
 dataset='KuaiSAR-u10-i10' # u10i10 debug ms to s
+dataset='UniKRec-u5-i5'
 
 gpu_id=1
 

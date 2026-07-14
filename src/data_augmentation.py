@@ -3,7 +3,12 @@ import copy
 import itertools
 import numpy as np
 
+import math
 import torch
+
+WATCH_TIME_FEATURE_DIM = 3
+WATCH_TIME_PAD_VECTOR = [0.0] * WATCH_TIME_FEATURE_DIM
+TIME_MODLE_DIM = 3
 
 def debias_watch_times(
     watch_times,
@@ -120,7 +125,17 @@ def normalize_watch_times(
     # *融合
     # fused_probs = (user_probs ** user_valid_debias) * (item_probs ** item_valid_debias)
     # fused_probs[user_valid_debias + item_valid_debias == 0] = 0.5 * 0.5
-    return list(zip(user_probs.tolist(), item_probs.tolist(), fused_probs.tolist()))
+    if WATCH_TIME_FEATURE_DIM == 3:
+        return list(zip(user_probs.tolist(), item_probs.tolist(), fused_probs.tolist()))
+    elif WATCH_TIME_FEATURE_DIM == 6:
+        # 原始数据
+        original_probs = torch.tensor([score for score in watch_times if score is not None])
+        # 高斯标准化
+        original_mean = global_item_mean_bias_stats.get('mean', 0)
+        original_std = global_item_mean_bias_stats.get('std', 1)
+        original_standardized = (original_probs - original_mean) / original_std
+        return list(zip(user_probs.tolist(), item_probs.tolist(), fused_probs.tolist(), 
+                        standardized_user.tolist(), standardized_item.tolist(), original_standardized.tolist()))
 
 def select_positions_by_score_linear(scores, threshold, mode, base_rate, split='train'):
     """基于正则化得分按概率选择序列位置。
@@ -183,6 +198,45 @@ def select_positions_by_score_linear(scores, threshold, mode, base_rate, split='
     return positions
 
 
+def expected_probability(alpha: float, beta: float) -> float:
+    """
+    计算在给定 alpha 和 beta 下，样本被选中的概率期望值。
+
+    参数:
+        alpha (float): 指数参数，必须 > 0。
+        beta  (float): 阈值参数，必须在 [0, 1] 区间内。
+
+    返回:
+        float: 期望概率 E[P(s)]。
+
+    数学公式:
+        s = (Φ(X1) + Φ(X2)) / 2，其中 X1, X2 独立标准正态。
+        选择概率 P(s) = 0 当 s <= beta，否则 P(s) = s^alpha。
+        期望值根据 beta 的位置分段计算。
+    """
+    # 参数验证
+    if not (0 <= beta <= 1):
+        raise ValueError("beta 必须在 [0, 1] 范围内")
+    if alpha <= 0:
+        raise ValueError("alpha 必须为正数")
+    # return beta * 4 * (1 - 2**(-alpha-1)) / ((alpha + 1) * (alpha + 2)) # P(s)= beta * (s ** alpha)
+
+    # 边界情况：beta == 1 时，区间为空，期望为 0
+    if beta == 1.0:
+        return 0.0
+
+    # 分段计算
+    if beta <= 0.5:
+        # 公式: (4 - 2^(1-alpha)) / ((alpha+1)*(alpha+2)) - 4 * beta^(alpha+2) / (alpha+2)
+        term1 = (4 - math.pow(2, 1 - alpha)) / ((alpha + 1) * (alpha + 2))
+        term2 = 4 * math.pow(beta, alpha + 2) / (alpha + 2)
+        return term1 - term2
+    else:
+        # 公式: 4 / ((alpha+1)*(alpha+2)) - 4*beta^(alpha+1)/(alpha+1) + 4*beta^(alpha+2)/(alpha+2)
+        term1 = 4 / ((alpha + 1) * (alpha + 2))
+        term2 = 4 * math.pow(beta, alpha + 1) / (alpha + 1)
+        term3 = 4 * math.pow(beta, alpha + 2) / (alpha + 2)
+        return term1 - term2 + term3
 
 def select_positions_by_score(scores, threshold, mode, base_rate, split='train'):
     """基于正则化得分按概率选择序列位置。score^alpha * beta，先定alpha再定beta
@@ -213,99 +267,6 @@ def select_positions_by_score(scores, threshold, mode, base_rate, split='train')
         positions = np.arange(len(scores))[probabilities > 0.95 * beta]
     return positions.tolist()
 
-
-def _ensure_watch_times_length(watch_times, length):
-    if not watch_times:
-        return [None] * length
-    times = list(watch_times)
-    if len(times) >= length:
-        return times[:length]
-    times.extend([None] * (length - len(times)))
-    return times
-
-
-def _rank_watch_times(watch_times):
-    if not watch_times:
-        return []
-    valid = [wt for wt in watch_times if wt is not None]
-    if not valid:
-        return [idx + 1 for idx in range(len(watch_times))]
-    unique_sorted = sorted(set(valid))
-    value_to_rank = {value: rank + 1 for rank, value in enumerate(unique_sorted)}
-    ranked = []
-    for idx, wt in enumerate(watch_times):
-        if wt is None:
-            ranked.append(idx + 1)
-        else:
-            ranked.append(value_to_rank[wt])
-    return ranked
-
-
-def _apply_item_adjustment_model(model, sequence, watch_times, noise_positions):
-    if model is None or not noise_positions:
-        return sequence
-    max_seq_length = model.args.max_seq_length
-
-    times = _ensure_watch_times_length(watch_times, len(sequence))
-
-    if isinstance(noise_positions, set):
-        noise_positions = sorted(noise_positions)
-    else:
-        noise_positions = list(noise_positions)
-    if not noise_positions:
-        return sequence
-
-    seq_length = len(sequence)
-    start_idx = max(seq_length - max_seq_length, 0)
-
-    clipped_sequence = list(sequence[start_idx:]) if seq_length > start_idx else []
-    clipped_times = list(times[start_idx:]) if times else []
-
-    effective_noise_positions = []
-    original_noise_positions = []
-    for pos in noise_positions:
-        if pos < 0 or pos >= seq_length:
-            continue
-        if pos < start_idx:
-            continue
-        original_noise_positions.append(pos)
-        effective_noise_positions.append(pos - start_idx)
-
-    if not effective_noise_positions:
-        return sequence
-
-    pad_len = max_seq_length - len(clipped_sequence)
-    if pad_len > 0:
-        clipped_sequence.extend([0] * pad_len)
-        if clipped_times:
-            clipped_times.extend([None] * pad_len)
-        else:
-            clipped_times = [None] * len(clipped_sequence)
-
-    time_ids = _rank_watch_times(clipped_times)
-    # time_ids = clipped_times
-
-    try:
-        device = next(model.parameters()).device
-    except StopIteration:
-        device = torch.device('cpu')
-
-    input_tensor = torch.tensor(clipped_sequence, dtype=torch.long, device=device).unsqueeze(0)
-    time_tensor = torch.tensor(time_ids, dtype=torch.long, device=device).unsqueeze(0)
-
-    model.eval()
-    with torch.no_grad():
-        encoded = model(input_tensor, time_tensor)
-        logits = model.get_logits(encoded).squeeze(0)
-
-    index_tensor = torch.tensor(effective_noise_positions, dtype=torch.long, device=device)
-    selected_logits = logits.index_select(0, index_tensor)
-    predictions = torch.argmax(selected_logits, dim=-1).tolist()
-
-    for pos, new_item in zip(original_noise_positions, predictions):
-        sequence[pos] = int(new_item)
-
-    return sequence
 
 class CombinatorialEnumerate(object):
     """Given M type of augmentations, and a original sequence, successively call \
@@ -515,39 +476,30 @@ class Random(object):
             def new_crop():
                 return Crop(tao=tao)
 
-            if self.augment_type_for_short == 'SI':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute()]
-            elif self.augment_type_for_short == 'SIM':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(), ]
-            elif self.augment_type_for_short == 'SIR':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(), new_reorder()]
-            elif self.augment_type_for_short == 'SIC':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(), new_crop()]
-            elif self.augment_type_for_short == 'SIMR':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(),  new_reorder()]
-            elif self.augment_type_for_short == 'SIMC':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(), new_crop()]
-            elif self.augment_type_for_short == 'SIRC':
-                self.short_seq_data_aug_methods = [new_insert(), new_substitute(), new_reorder(), new_crop()]
-            else:
-                print("all aug set for short sequences")
-                self.short_seq_data_aug_methods = [
-                    new_insert(),
-                    new_substitute(),
-                    new_crop(),
-                    new_mask(),
-                    new_reorder(),
-                ]
+            self.short_seq_data_aug_methods = []
+            if 'I' in self.augment_type_for_short:
+                self.short_seq_data_aug_methods.append(new_insert())
+            if 'S' in self.augment_type_for_short:
+                self.short_seq_data_aug_methods.append(new_substitute())
+            # if 'M' in self.augment_type_for_short:
+            #     self.short_seq_data_aug_methods.append(new_mask())
+            if 'R' in self.augment_type_for_short:
+                self.short_seq_data_aug_methods.append(new_reorder())
+            if 'C' in self.augment_type_for_short:
+                self.short_seq_data_aug_methods.append(new_crop())
+
             if 'M' in self.augment_type_for_short:
                 self.long_seq_data_aug_methods = self.short_seq_data_aug_methods + [new_mask()]
+            else:
+                self.long_seq_data_aug_methods = self.short_seq_data_aug_methods
             # self.long_seq_data_aug_methods = self.short_seq_data_aug_methods
-    def __call__(self, sequence, watch_times=None, user_id=None):
+    def __call__(self, sequence, watch_times=None, user_id=None, wo_time_adaptive=False):
         if self.augment_threshold == -1:
             #randint generate int x in range: a <= x <= b
             augment_method_idx = random.randint(0, len(self.data_augmentation_methods)-1)
             augment_method = self.data_augmentation_methods[augment_method_idx]
             # print(augment_method.__class__.__name__) # debug usage
-            return augment_method(sequence, watch_times, user_id=user_id)
+            return augment_method(sequence, watch_times, user_id=user_id, wo_time_adaptive=wo_time_adaptive)
         elif self.augment_threshold > 0:
             seq_len = len(sequence)
             if seq_len > self.augment_threshold:
@@ -555,13 +507,13 @@ class Random(object):
                 augment_method_idx = random.randint(0, len(self.long_seq_data_aug_methods)-1)
                 augment_method = self.long_seq_data_aug_methods[augment_method_idx]
                 # print(augment_method.__class__.__name__) # debug usage
-                return augment_method(sequence, watch_times, user_id=user_id)
+                return augment_method(sequence, watch_times, user_id=user_id, wo_time_adaptive=wo_time_adaptive)
             elif seq_len <= self.augment_threshold:
                 #randint generate int x in range: a <= x <= b
                 augment_method_idx = random.randint(0, len(self.short_seq_data_aug_methods)-1)
                 augment_method = self.short_seq_data_aug_methods[augment_method_idx]
                 # print(augment_method.__class__.__name__) # debug usage
-                return augment_method(sequence, watch_times, user_id=user_id)                
+                return augment_method(sequence, watch_times, user_id=user_id, wo_time_adaptive=wo_time_adaptive)                
 
 def _ensmeble_sim_models(top_k_one, top_k_two):
     # only support top k = 1 case so far
@@ -600,13 +552,13 @@ class Insert(object):
         self.global_item_mean_bias_stats = global_item_mean_bias_stats
         self.global_user_mean_bias_stats = global_user_mean_bias_stats
         self.last_noise_labels = None
- 
-    def __call__(self, sequence, watch_times=None, user_id=None):
+
+    def __call__(self, sequence, watch_times=None, user_id=None, wo_time_adaptive=False):
         assert len(sequence) == len(watch_times) if watch_times is not None else True, "Length of sequence and watch_times should be equal."
         copied_sequence = copy.deepcopy(sequence)
         copied_watch_times = copy.deepcopy(watch_times)
         scores = None
-        if copied_watch_times is not None:
+        if copied_watch_times is not None and not wo_time_adaptive:
             scores = normalize_watch_times(
                 copied_watch_times,
                 sequence=copied_sequence,
@@ -629,12 +581,18 @@ class Insert(object):
                 mode='prefer_high',
                 base_rate=self.insert_rate,
             )
-        # BUG 如果没有选中任何位置，则随机选择一些位置进行插入？优化一下
         if not insert_idx:
-            return copied_sequence, copied_watch_times
-            insert_nums = max(int(self.insert_rate * len(copied_sequence)), 1)
+            if wo_time_adaptive is False:
+                return copied_sequence, copied_watch_times
+            # 随机选择一些位置进行插入？优化一下
+            # insert_nums = int(len(copied_sequence) * (1-self.insert_rate**(self.score_threshold+1))/(self.score_threshold+1))
+            insert_nums = int(len(copied_sequence) * expected_probability(alpha=self.score_threshold, beta=self.insert_rate))
             insert_nums = min(insert_nums, len(copied_sequence))
-            insert_idx = random.sample(range(len(copied_sequence)), k=insert_nums)
+            if insert_nums <= 0:
+                insert_idx = []
+            else:
+                insert_idx = random.sample(range(len(copied_sequence)), k=insert_nums)
+        # if self.item_adjustment_model is not None and wo_time_adaptive is False: # base_ssl
         if self.item_adjustment_model is not None:
             insert_idx_set = set(insert_idx)
             # base_times = _ensure_watch_times_length(watch_times, len(copied_sequence))
@@ -667,9 +625,9 @@ class Insert(object):
                     new_times.append(time_value)
                     noise_labels.append('norm')
 
-            adjusted_sequence = _apply_item_adjustment_model(
-                self.item_adjustment_model,
-                new_sequence,
+            adjusted_sequence = self.item_adjustment_model._apply_item_adjustment_model(
+                user_id,
+                new_sequence,   
                 new_times,
                 noise_positions,
             )
@@ -734,12 +692,12 @@ class Substitute(object):
         self.global_user_mean_bias_stats = global_user_mean_bias_stats
         self.last_noise_labels = None
 
-    def __call__(self, sequence, watch_times=None, user_id=None):
+    def __call__(self, sequence, watch_times=None, user_id=None, wo_time_adaptive=False):
         assert len(sequence) == len(watch_times) if watch_times is not None else True, "Length of sequence and watch_times should be equal."
         copied_sequence = copy.deepcopy(sequence)
         copied_watch_times = copy.deepcopy(watch_times)
         scores = None
-        if copied_watch_times is not None:
+        if copied_watch_times is not None and not wo_time_adaptive:
             scores = normalize_watch_times(
                 copied_watch_times,
                 sequence=copied_sequence,
@@ -762,23 +720,26 @@ class Substitute(object):
                 mode='prefer_low',
                 base_rate=self.substitute_rate,
             )
-        if not substitute_idx: # TODO 随机替代?
-            return copied_sequence, copied_watch_times
-            # substitute_nums = max(int(self.substitute_rate * len(copied_sequence)), 1) if copied_sequence else 0
-            # substitute_nums = min(substitute_nums, len(copied_sequence))
-            # if substitute_nums > 0:
-            #     substitute_idx = random.sample(range(len(copied_sequence)), k=substitute_nums)
-            # else:
-            #     substitute_idx = []
+        if not substitute_idx:
+            if wo_time_adaptive is False:
+                return copied_sequence, copied_watch_times
+            # substitute_nums = int(len(copied_sequence) * (1-self.substitute_rate**(self.threshold+1))/(self.threshold+1)) if copied_sequence else 0
+            substitute_nums = int(len(copied_sequence) * expected_probability(alpha=self.threshold, beta=self.substitute_rate)) if copied_sequence else 0
+            substitute_nums = min(substitute_nums, len(copied_sequence))
+            if substitute_nums > 0:
+                substitute_idx = random.sample(range(len(copied_sequence)), k=substitute_nums)
+            else:
+                substitute_idx = []
         substitute_idx = sorted(set(substitute_idx))
+        # if self.item_adjustment_model is not None and wo_time_adaptive is False: # base_ssl
         if self.item_adjustment_model is not None:
             # base_times = _ensure_watch_times_length(watch_times, len(copied_sequence))
             noise_labels = ['norm'] * len(copied_sequence)
             for idx in substitute_idx:
                 # mark targets that require refinement
                 noise_labels[idx] = 'substitute'
-            adjusted_sequence = _apply_item_adjustment_model(
-                self.item_adjustment_model,
+            adjusted_sequence = self.item_adjustment_model._apply_item_adjustment_model(
+                user_id,
                 copied_sequence,
                 copied_watch_times,
                 substitute_idx,
@@ -795,22 +756,47 @@ class Substitute(object):
                 copied_sequence[index] = self.item_similarity_model.most_similar(copied_sequence[index])[0]
         return copied_sequence, copied_watch_times
 
-class Crop(object):
-    """Randomly crop a subseq from the original sequence"""
-    def __init__(self, tao=0.2):
-        self.tao = tao
+# class Crop(object):
+#     """Randomly crop a subseq from the original sequence"""
+#     def __init__(self, tao=0.2):
+#         self.tao = tao
 
-    def __call__(self, sequence, watch_times=None, user_id=None):
-        # make a deep copy to avoid original sequence be modified
-        copied_sequence = copy.deepcopy(sequence)
-        sub_seq_length = int(self.tao*len(copied_sequence))
-        #randint generate int x in range: a <= x <= b
-        start_index = random.randint(0, len(copied_sequence)-sub_seq_length-1)
-        if sub_seq_length<1:
-            return [copied_sequence[start_index]]
+#     def __call__(self, sequence, watch_times=None, user_id=None):
+#         # make a deep copy to avoid original sequence be modified
+#         copied_sequence = copy.deepcopy(sequence)
+#         sub_seq_length = int(self.tao*len(copied_sequence))
+#         #randint generate int x in range: a <= x <= b
+#         start_index = random.randint(0, len(copied_sequence)-sub_seq_length-1)
+#         if sub_seq_length<1:
+#             return [copied_sequence[start_index]]
+#         else:
+#             cropped_seq = copied_sequence[start_index:start_index+sub_seq_length]
+#             return cropped_seq
+
+
+class Crop(object):
+    def __init__(self, tao=0.6, min_length=10):
+        self.tao = tao
+        self.min_length = min_length
+
+    def __call__(self, sequence, watch_times=None, user_id=None, wo_time_adaptive=False):
+        seq_len = len(sequence)
+        sub_len = max(self.min_length, int(self.tao * seq_len))
+        sub_len = min(sub_len, seq_len)  # 防止浮点误差
+        
+        max_start = seq_len - sub_len
+        if max_start < 0:
+            start_index = 0
         else:
-            cropped_seq = copied_sequence[start_index:start_index+sub_seq_length]
-            return cropped_seq
+            start_index = random.randint(0, max_start)
+        
+        cropped_seq = sequence[start_index:start_index + sub_len]
+        
+        # 修正点2：同步处理时间戳
+        if watch_times is not None:
+            cropped_times = watch_times[start_index:start_index + sub_len]
+            return cropped_seq, cropped_times
+        return cropped_seq, watch_times
 
 class Mask(object):
     """Randomly mask k items given a sequence"""
@@ -829,11 +815,11 @@ class Mask(object):
         self.global_item_mean_bias_stats = global_item_mean_bias_stats
         self.global_user_mean_bias_stats = global_user_mean_bias_stats
 
-    def __call__(self, sequence, watch_times=None, user_id=None):
+    def __call__(self, sequence, watch_times=None, user_id=None, wo_time_adaptive=False):
         # make a deep copy to avoid original sequence be modified
         copied_sequence = copy.deepcopy(sequence)
         copied_watch_times = copy.deepcopy(watch_times)
-        if watch_times is not None:
+        if watch_times is not None and wo_time_adaptive is False:
             scores = normalize_watch_times(
                 copied_watch_times,
                 sequence=copied_sequence,
@@ -859,21 +845,19 @@ class Mask(object):
             if mask_positions:
                 copied_sequence = [item for idx, item in enumerate(copied_sequence) if idx not in mask_positions]
                 copied_watch_times = [wt for idx, wt in enumerate(copied_watch_times) if idx not in mask_positions]
-            # if mask_positions:
-            #     for idx in mask_positions:
-            #         copied_sequence[idx] = 0
-            #         new_watch_times[idx] = None
             return copied_sequence, copied_watch_times
-        return self._random_mask(copied_sequence) # 退化版本
+        return self._random_mask(copied_sequence, copied_watch_times) # 消融版本
 
-    def _random_mask(self, sequence):
-        mask_nums = int(self.gamma * len(sequence))
+    def _random_mask(self, sequence, watch_times=None):
+        # mask_nums = int(len(sequence) * (1 - self.gamma**(self.threshold+1))/(self.threshold+1)) # 假设均匀分布
+        mask_nums = int(len(sequence) * expected_probability(alpha=self.threshold, beta=self.gamma))
         if mask_nums <= 0:
-            return sequence
+            return sequence, watch_times
         mask_idx = random.sample(range(len(sequence)), k=mask_nums)
-        for idx in mask_idx:
-            sequence[idx] = 0
-        return sequence
+        sequence = [item for idx, item in enumerate(sequence) if idx not in mask_idx]
+        if watch_times is not None:
+            watch_times = [wt for idx, wt in enumerate(watch_times) if idx not in mask_idx]
+        return sequence, watch_times
 
 class Reorder(object):
     """Randomly shuffle a continuous sub-sequence"""

@@ -4,9 +4,11 @@ import numpy as np
 
 import copy
 import math
+from types import SimpleNamespace
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from data_augmentation import TIME_MODLE_DIM, WATCH_TIME_FEATURE_DIM, WATCH_TIME_PAD_VECTOR
 
 
 class NCELoss(nn.Module):
@@ -294,45 +296,34 @@ class SelfAttention(nn.Module):
         self.value = nn.Linear(args.hidden_size, self.all_head_size)
 
         self.enable_watch_time_gate = args.enable_watch_time_gate
+        
         if self.enable_watch_time_gate:
-            # self.stcnn = nn.Sequential(
-            #     # 先聚合head维度(空间维度) heads->1
-            #     nn.Conv2d(in_channels=args.num_attention_heads, out_channels=1, kernel_size=(1,1)),
-            #     # 再聚合最后的seq_len维度 L->1
-            #     # nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,args.max_seq_length)), # 或者换成下面三行
-            #     nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,3)), # 局部感受野（短期兴趣）-参数更少，更适合推荐？
-            #     nn.Conv2d(in_channels=1, out_channels=1, kernel_size=(1,3)),
-            #     nn.AdaptiveAvgPool2d((None,1)),
-            #     nn.ReLU(), # [B, 1, L, 1]
-            #     nn.Flatten(start_dim=1, end_dim=2) # [B, L, 1]
-            # )
-            # self.tcn = MultiScaleTemporalConvGate(seq_len=args.max_seq_length)
             # self.gate_proj = nn.Linear(watch_time_dim, 1) # attn级别的gate
-            watch_time_dim = getattr(args, 'watch_time_dim', 3)
-            self.raw_watch_dim = max(3, watch_time_dim//3)
-            self.diff_watch_dim = max(watch_time_dim - self.raw_watch_dim, 0)
-            self.raw_k_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
-            self.raw_v_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
-            self.diff_tcn = CausalDiffTCN(self.diff_watch_dim) if self.diff_watch_dim > 0 else None
-            self.diff_q_proj = nn.Linear(self.diff_watch_dim, self.all_head_size) if self.diff_watch_dim > 0 else None
-
-            if args.enable_watch_time_gate:
-                # self.gate_proj = nn.Sequential(
-                #     # nn.BatchNorm1d(watch_time_dim),
-                #     # nn.Linear(watch_time_dim, watch_time_dim),
-                #     # nn.ReLU(),
-                #     # nn.LayerNorm(watch_time_dim, eps=1e-12),
-                #     nn.Linear(watch_time_dim, self.num_attention_heads),
-                #     # nn.ReLU(),
-                #     # nn.Tanh(),
-                #     # nn.Sigmoid()
-                # )
-                self.gate_proj = nn.Linear(self.raw_watch_dim, args.hidden_size)
-            # self.gate_proj = nn.Linear(watch_time_dim, self.all_head_size) # embed级别的gate
-            # self.gate_proj = nn.Linear(watch_time_dim+1, self.num_attention_heads) # item级别的gate
-            # self.gate_proj = nn.Linear(args.hidden_size, self.all_head_size)
-            # self.stcnn = STCNN(seq_len=args.max_seq_length, num_heads=args.num_attention_heads)
-
+            self.raw_watch_dim = TIME_MODLE_DIM
+            # self.raw_watch_dim = max(3, watch_time_dim//3)
+            # self.diff_watch_dim = max(watch_time_dim - self.raw_watch_dim, 0)
+            if False:
+                self.raw_k_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+                self.raw_v_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+            else:
+                self.raw_q_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+                self.raw_k_proj = nn.Linear(self.raw_watch_dim, self.all_head_size)
+                # Learnable scales let each dataset adaptively control watch-time injection strength.
+                # self.scale = nn.Parameter(torch.tensor(0.0))
+            # self.diff_tcn = CausalDiffTCN(self.diff_watch_dim) if self.diff_watch_dim > 0 else None
+            # self.diff_q_proj = nn.Linear(self.diff_watch_dim, self.all_head_size) if self.diff_watch_dim > 0 else None
+            
+            self.gate_proj = nn.Linear(self.raw_watch_dim+args.hidden_size, 1)
+            # self.gate_proj = nn.Sequential(
+            #     # nn.BatchNorm1d(watch_time_dim),
+            #     # nn.Linear(watch_time_dim, watch_time_dim),
+            #     # nn.ReLU(),
+            #     # nn.LayerNorm(watch_time_dim, eps=1e-12),
+            #     nn.Linear(watch_time_dim, self.num_attention_heads),
+            #     # nn.ReLU(),
+            #     # nn.Tanh(),
+            #     # nn.Sigmoid()
+            # )
         self.attn_dropout = nn.Dropout(args.attention_probs_dropout_prob)
 
         # 做完self-attention 做一个前馈全连接 LayerNorm 输出
@@ -352,13 +343,25 @@ class SelfAttention(nn.Module):
         mixed_value_layer = self.value(input_tensor)
         if watch_times is not None and self.enable_watch_time_gate:
             watch_times = watch_times.to(dtype=input_tensor.dtype)
-            raw_watch = watch_times[:, :, :self.raw_watch_dim]
-            mixed_key_layer = mixed_key_layer + self.raw_k_proj(raw_watch)
-            mixed_value_layer = mixed_value_layer + self.raw_v_proj(raw_watch)
-            if self.diff_tcn is not None and self.diff_q_proj is not None:
-                diff_watch = watch_times[:, :, self.raw_watch_dim:]
-                diff_repr = self.diff_tcn(diff_watch)  # [B, L, diff_dim]
-                mixed_query_layer = mixed_query_layer + self.diff_q_proj(diff_repr)
+            raw_watch = watch_times[:, :, -self.raw_watch_dim:] # 取standard
+            # raw_watch = watch_times[:, :, :self.raw_watch_dim] - 0.5 # 取probs且中心化
+            # raw_watch = watch_times[:, :, :self.raw_watch_dim] # 取probs不中心化
+            if False:
+                mixed_key_layer = mixed_key_layer + self.raw_k_proj(raw_watch)
+                mixed_value_layer = mixed_value_layer + self.raw_v_proj(raw_watch)
+            else:
+                # time_scale = torch.sigmoid(self.scale)
+                # 无参数动态加权（根据特征相似度计算时间权重）
+                # 输出特征mixed_query_layer和dur_k的特征尺度差差异，看看是不是尺度问题导致的融合异常(看看要不要加layer_norm)
+                # print("watch_time raw_k_proj scale:", self.raw_q_proj(raw_watch).abs().mean().item(), "mixed_query_layer scale:", mixed_query_layer.abs().mean().item())
+                # watch_time raw_k_proj scale: 0.3474687337875366 mixed_query_layer scale: 0.39785000681877136
+                # time_scale = torch.sigmoid(torch.mean(mixed_query_layer * self.raw_q_proj(raw_watch), dim=-1, keepdim=True))  # [B, L, 1]
+                # time_scale = torch.sigmoid(torch.mean(input_tensor.detach() * self.raw_q_proj(raw_watch), dim=-1, keepdim=True))  # [B, L, 1]
+                # 拼接+小MLP+tanh门控
+                time_scale = torch.tanh(self.gate_proj(torch.cat([input_tensor.detach(), raw_watch], dim=-1)))
+                # print("watch_time gate score scale:", time_scale.mean().item(), time_scale.std().item())
+                mixed_query_layer = mixed_query_layer + time_scale * self.raw_q_proj(raw_watch)
+                mixed_key_layer = mixed_key_layer + time_scale *  self.raw_k_proj(raw_watch)
 
         query_layer = self.transpose_for_scores(mixed_query_layer)
         key_layer = self.transpose_for_scores(mixed_key_layer)
@@ -393,16 +396,16 @@ class SelfAttention(nn.Module):
             # gate_score = gate_score.permute(0, 2, 1, 3).contiguous()      # [B, heads, L, head_dim]
             # context_layer = context_layer * gate_score
             # =======================embed级别========================
-            gate_input = watch_times[:,:,:self.raw_watch_dim].to(context_layer.dtype)  # [B, L, hidden]
-            gate = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, hidden]
-            gate = gate.view(gate.size(0), gate.size(1), self.num_attention_heads, self.attention_head_size)
-            gate = gate.permute(0, 2, 1, 3).contiguous()      # [B, heads, L, head_dim]
-            context_layer = context_layer * gate
-            # =======================item级别========================
-            # gate_input = watch_times.to(context_layer.dtype)  # [B, L, watch_time_dim]
-            # gate_score = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, heads] TODO 注意可视化需要[B, L]
-            # gate = gate_score.unsqueeze(-1).permute(0, 2, 1, 3).contiguous()      # [B, heads, L, 1]
+            # gate_input = watch_times[:,:,:self.raw_watch_dim].to(context_layer.dtype)  # [B, L, hidden]
+            # gate = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, hidden]
+            # gate = gate.view(gate.size(0), gate.size(1), self.num_attention_heads, self.attention_head_size)
+            # gate = gate.permute(0, 2, 1, 3).contiguous()      # [B, heads, L, head_dim]
             # context_layer = context_layer * gate
+            # =======================item级别========================
+            gate_input = watch_times[:,:,:self.raw_watch_dim].to(context_layer.dtype)  # [B, L, watch_time_dim]
+            gate_score = torch.sigmoid(self.gate_proj(gate_input))  # [B, L, heads] TODO 注意可视化需要[B, L]
+            gate = gate_score.unsqueeze(-1).permute(0, 2, 1, 3).contiguous()      # [B, heads, L, 1]
+            context_layer = context_layer * gate * 2
             # TODO 加入因果关系约束，不要引入未来信息(正则化和probs)——把gate提前到probs计算部分，类似稀疏注意力（需要证明等价性），实现因果+多头的复杂门控(每个时间和每个头都是个性化的)
             # ======================================================
 
@@ -466,11 +469,32 @@ class Layer(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, args):
+    def __init__(
+        self,
+        num_hidden_layers,
+        hidden_size,
+        num_attention_heads,
+        attention_probs_dropout_prob,
+        hidden_dropout_prob,
+        hidden_act,
+        enable_watch_time_gate=False,
+        max_seq_length=0,
+        watch_time_dim=3,
+    ):
         super(Encoder, self).__init__()
+        args = SimpleNamespace(
+            num_hidden_layers=num_hidden_layers,
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            attention_probs_dropout_prob=attention_probs_dropout_prob,
+            hidden_dropout_prob=hidden_dropout_prob,
+            hidden_act=hidden_act,
+            enable_watch_time_gate=enable_watch_time_gate,
+            max_seq_length=max_seq_length,
+            watch_time_dim=watch_time_dim,
+        )
         layer = Layer(args)
-        self.layer = nn.ModuleList([copy.deepcopy(layer)
-                                    for _ in range(args.num_hidden_layers)])
+        self.layer = nn.ModuleList([copy.deepcopy(layer) for _ in range(args.num_hidden_layers)])
 
     def forward(self, hidden_states, attention_mask, output_all_encoded_layers=True, watch_times=None, ret_score=False):
         all_encoder_layers = []

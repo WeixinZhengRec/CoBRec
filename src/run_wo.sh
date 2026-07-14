@@ -17,6 +17,7 @@
 dataset='KuaiRand-u10-i10'
 dataset='KuaiRec-u5-i5'
 dataset='KuaiSAR-u20-i20' # u10i10 debug ms to s
+dataset='UniKRec-u5-i5'
 
 gpu_id=1
 
@@ -72,7 +73,7 @@ case "$dataset" in
     substitute_rate=0.5
     mask_rate=0.7
     ;;
-  KuaiRec-u5-i5)
+  KuaiRec-u5-i5|UniKRec-u5-i5)
     # cf_weight=0.01
     # cf_weight=0
     # insert_score_threshold=0.9
