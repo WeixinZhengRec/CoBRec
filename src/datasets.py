@@ -13,7 +13,6 @@ from data_augmentation import (
     Insert,
     Random,
     CombinatorialEnumerate,
-    debias_watch_times,
     normalize_watch_times,
     WATCH_TIME_PAD_VECTOR,
 )
@@ -41,69 +40,6 @@ def _pad_list(data: List, max_len: int, pad_value) -> List:
         return data[-max_len:]
     pad_len = max_len - len(data)
     return [pad_value] * pad_len + data
-
-
-# ===================== ✅ 定义【小样本高斯分布验证函数】：最优可视化+最优检验 =====================
-def check_gaussian_small_sample(data, title):
-    import matplotlib.pyplot as plt
-    from scipy import stats
-    plt.rcParams['font.sans-serif'] = ['DejaVu Sans']  # 中文
-    plt.rcParams['axes.unicode_minus'] = False  # 用来正常显示负号
-    """
-    专为 n<50 小样本设计的高斯验证函数
-    输入：一维数据(列表/数组/Series)、图表标题
-    输出：Q-Q图+直方图+箱线图 + Shapiro-Wilk检验 + 明确结论
-    """
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    fig.suptitle(f"{title} - 高斯分布验证 (n<50小样本)", fontsize=12, fontweight='bold')
-    
-    # 1. 核心：Q-Q正态概率图 (重中之重，看是否紧贴对角线)
-    stats.probplot(data, dist="norm", plot=axes[0])
-    axes[0].set_title('① Q-Q正态概率图 (核心依据)', fontsize=10)
-    axes[0].grid(alpha=0.3)
-    
-    # 2. 辅助：直方图+正态拟合曲线 (小样本优化：减少柱数，看趋势即可)
-    axes[1].hist(data, bins=8, density=True, edgecolor='black', alpha=0.7, label='直方图')
-    # 绘制正态拟合曲线
-    mu, sigma = data.mean(), data.std()
-    x = np.linspace(data.min(), data.max(), 100)
-    axes[1].plot(x, stats.norm.pdf(x, mu, sigma), 'r-', linewidth=2, label='正态拟合曲线')
-    axes[1].legend()
-    axes[1].set_title('② 直方图+正态拟合', fontsize=10)
-    axes[1].grid(alpha=0.3)
-    
-    # 3. 补充：箱线图 (看对称性)
-    # axes[2].boxplot(data, vert=False, patch_artist=True, boxprops=dict(facecolor='lightblue'))
-    # axes[2].set_title('③ 箱线图 (对称性验证)', fontsize=10)
-    # axes[2].grid(alpha=0.3)
-
-    median = np.median(data)
-    mad = np.median(np.abs(data - median))
-    mz_values = 0.6745 * (data - median) / mad
-    # ========== 绘制修正Z-Score图（axes[2]子图，和你原图样式完全一致） ==========
-    axes[2].scatter(mz_values, np.zeros_like(mz_values), color='lightblue', alpha=0.7, s=25)
-    # 画中心对称轴（0值线，中位数位置，核心参考线，深蓝色加粗）
-    axes[2].axvline(x=0, color='darkblue', linestyle='-', linewidth=1.8, alpha=0.9)
-    # 画异常值判定阈值线 ±3.5（修正Z-Score通用标准，红色虚线）
-    axes[2].axvline(x=3.5, color='red', linestyle='--', alpha=0.6, linewidth=1)
-    axes[2].axvline(x=-3.5, color='red', linestyle='--', alpha=0.6, linewidth=1)
-    # 标题/网格 和你原代码一模一样，不用改
-    axes[2].set_title('③ 修正Z-Score图 (对称性验证)', fontsize=10)
-    axes[2].grid(alpha=0.3)
-    
-    plt.tight_layout()
-    # plt.show()
-    plt.savefig(f"./gaussian_check/{title}.png", dpi=300)
-    plt.close()
-    # 唯一最优检验：Shapiro-Wilk检验
-    shapiro_stat, shapiro_p = stats.shapiro(data)
-    print("-"*50)
-    print(f"{title} | Shapiro-Wilk 正态检验结果")
-    print(f"统计量 = {shapiro_stat:.4f}, P值 = {shapiro_p:.4f}")
-    if shapiro_p > 0.05:
-        print(f"✅ 结论：P>0.05，该小样本数据 近似符合高斯分布！")
-    else:
-        print(f"❌ 结论：P≤0.05，该小样本数据 不符合高斯分布！")
 
 def clean_data(user_sequences, max_seq_length: int = 512, holdout: int = 2):
     """Clean anomaly item of user sequences by user&item Modified Z-score.
@@ -315,11 +251,6 @@ class RecWithContrastiveLearningDataset(Dataset):
         self.user_seq_with_time = user_seq
         self.user_seq = [sequence_to_item_ids(seq) for seq in user_seq]
         self.user_watch_times = [sequence_to_watch_times(seq) for seq in user_seq]
-        # if data_type == 'train':
-        #     self.user_id, self.user_seq, self.user_watch_times = self._preprocess(self.user_seq, self.user_watch_times)
-        # self.item_time_stats = getattr(args, 'item_time_stats', None) or _build_item_watch_time_stats(self.user_seq_with_time)
-        # self.user_time_stats = getattr(args, 'user_time_stats', {})
-        # self.global_time_stats = getattr(args, 'global_watch_time_stats', {'mean': 0.0, 'std': 1.0})
         self.test_neg_items = test_neg_items
         self.data_type = data_type
         self.max_len = args.max_seq_length
@@ -551,30 +482,9 @@ class RecWithContrastiveLearningDataset(Dataset):
             user_mean_bias_stats=self.args.user_mean_bias_stats,
             global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
             global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
-        ) # BUG 要不要使用原始特征
-        # scores = debias_watch_times(
-        #     input_watch_times,
-        #     sequence=copied_input_ids,
-        #     item_time_stats=self.args.item_time_stats,
-        #     user_time_stats=self.args.user_time_stats,
-        #     user_id=user_id,
-        #     global_time_stats=self.args.global_time_stats,
-        # )
+        )
         pad_vector = WATCH_TIME_PAD_VECTOR[:]
         scores = [entry if entry is not None else pad_vector for entry in scores]
-        # target_scores = normalize_watch_times(
-        #     target_watch_times,
-        #     sequence=target_pos,
-        #     item_time_stats=self.args.item_time_stats,
-        #     user_time_stats=self.args.user_time_stats,
-        #     user_id=user_id,
-        #     global_item_time_stats=self.args.global_item_time_stats,
-        #     global_user_time_stats=self.args.global_user_time_stats,
-        #     item_mean_bias_stats=self.args.item_mean_bias_stats,
-        #     user_mean_bias_stats=self.args.user_mean_bias_stats,
-        #     global_item_mean_bias_stats=self.args.global_item_mean_bias_stats,
-        #     global_user_mean_bias_stats=self.args.global_user_mean_bias_stats,
-        # ) if target_watch_times is not None else []
         target_scores = [None] * len(target_pos)
         target_scores = [entry if entry is not None else pad_vector[:] for entry in target_scores]
         if not target_scores:
@@ -656,10 +566,6 @@ class RecWithContrastiveLearningDataset(Dataset):
         user_id = index
         items = self.user_seq[index]
         watch_times = self.user_watch_times[index]
-        # if self.data_type == 'train':
-        #     user_id = self.user_id[index]
-        #     items = self.user_seq[index]
-        #     watch_times = self.user_watch_times[index]
 
         assert self.data_type in {"train", "valid", "test"}
 
@@ -671,11 +577,7 @@ class RecWithContrastiveLearningDataset(Dataset):
             input_watch_times = watch_times[:-3][-self.max_len:] if watch_times else []
             target_pos = items[1:-2][-self.max_len:]
             target_watch_times = watch_times[1:-2][-self.max_len:] if watch_times else []
-            answer = [0] # no use
-            # input_ids = items[:-1]
-            # input_watch_times = watch_times[:-1]
-            # target_pos = items[1:]
-            # answer = [0] # no use
+            answer = [0]
         elif self.data_type == 'valid':
             input_ids = items[:-2][-self.max_len:]
             target_pos = items[1:-1][-self.max_len:]
@@ -688,14 +590,6 @@ class RecWithContrastiveLearningDataset(Dataset):
             input_watch_times = watch_times[:-1][-self.max_len:] if watch_times else []
             target_watch_times = watch_times[1:][-self.max_len:] if watch_times else []
             answer = [items[-1]]
-        else:
-            # test不要加噪声！！！
-            assert False, "data_type for noise addition should not be 'other' during testing"
-            items_with_noise, watch_times_with_noise = self._add_noise_interactions(items, watch_times)
-            input_ids = items_with_noise[:-1]
-            target_pos = items_with_noise[1:]
-            answer = [items_with_noise[-1]]
-            input_watch_times = watch_times_with_noise[:-1]
         if self.data_type == "train":
             # 随机Crop成一个序列
             # idx = random.randint(0, len(input_ids)-1) if len(input_ids)>1 else 0
@@ -715,15 +609,6 @@ class RecWithContrastiveLearningDataset(Dataset):
         elif self.data_type == 'test':
             cur_rec_tensors = self._data_sample_rec_task(user_id, items, input_ids, \
                                 target_pos, answer, index, input_watch_times, target_watch_times)
-            return cur_rec_tensors
-        else:
-            cur_rec_tensors = self._data_sample_rec_task(user_id, items_with_noise, input_ids, \
-                                target_pos, answer, index, input_watch_times, target_watch_times)
-            # 根据cur_rec_tensors[1]即新的input_ids获取对应的input_watch_times进行增强
-            # aug_input_ids, watch_times = self._test_data_augmentation(input_ids, input_watch_times)
-            # rec_tensor_list = list(cur_rec_tensors)
-            # rec_tensor_list[1] = aug_input_ids
-            # cur_rec_tensors = tuple(rec_tensor_list)
             return cur_rec_tensors
 
     def __len__(self):
@@ -1366,14 +1251,3 @@ if __name__ == '__main__':
         print("cf_batch:", cf_batch)
         if i >2:
             break
-#     print("----- sasrec ------")
-#     train_dataset = SASRecDataset(args, user_seq, data_type='train')
-#     train_sampler = RandomSampler(train_dataset)
-#     train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=1)
-#     rec_cf_data_iter = tqdm(enumerate(train_dataloader), total=len(train_dataloader))
-
-#     for i, rec_batch in rec_cf_data_iter:
-#         for j in range(len(rec_batch)):
-#             print("tensor ", j,rec_batch[j])
-#         if i >2:
-#             break

@@ -707,11 +707,3 @@ class OfflineItemSimilarity:
             if with_score:
                 return list(map(lambda x: (int(x), 0.0), random_items))
             return list(map(lambda x: int(x), random_items))
-
-if __name__ == '__main__':
-    onlineitemsim = OnlineItemSimilarity(item_size=10)
-    item_embeddings = nn.Embedding(10, 6, padding_idx=0)
-    onlineitemsim.update_embedding_matrix(item_embeddings)
-    item_idx = torch.tensor(2, dtype=torch.long)
-    similiar_items = onlineitemsim.most_similar(item_idx=item_idx, top_k=1)
-    print(similiar_items)
