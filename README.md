@@ -1,4 +1,4 @@
-# CoSeRec
+# CoBRec
 
 Contrastive Self-supervised Sequential Recommendation with Robust Augmentation.
 

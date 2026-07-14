@@ -15,7 +15,7 @@ from datasets import (
     clean_data,
 )
 from models import SASRecWithAdjustmentModel, OfflineItemSimilarity, OnlineItemSimilarity
-from trainers import CoSeRecAdjustmentTrainer, AccumulatingChronometer
+from trainers import CoBRecAdjustmentTrainer, AccumulatingChronometer
 from utils import EarlyStopping, get_user_seqs, check_path, set_seed, generate_test_neg_items, GateScoreVisualizer
 
 
@@ -66,7 +66,7 @@ def parse_args():
     parser.add_argument('--lambda_core', default=0.01, type=float)
 
     # model args
-    parser.add_argument('--model_name', default='CoSeRecJoint', type=str)
+    parser.add_argument('--model_name', default='CoBRecJoint', type=str)
     parser.add_argument('--hidden_size', type=int, default=64)
     parser.add_argument('--num_hidden_layers', type=int, default=2)
     parser.add_argument('--num_attention_heads', default=2, type=int)
@@ -222,7 +222,7 @@ def main():
     test_sampler = SequentialSampler(test_dataset)
     test_dataloader = DataLoader(test_dataset, sampler=test_sampler, batch_size=args.batch_size)
 
-    trainer = CoSeRecAdjustmentTrainer(
+    trainer = CoBRecAdjustmentTrainer(
         model,
         train_dataloader,
         eval_dataloader,

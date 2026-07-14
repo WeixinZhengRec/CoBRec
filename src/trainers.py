@@ -324,14 +324,14 @@ class Trainer:
         rating_pred = torch.matmul(seq_out, test_item_emb.transpose(0, 1))
         return rating_pred
 
-class CoSeRecTrainer(Trainer):
+class CoBRecTrainer(Trainer):
 
     def __init__(self, model,
                  train_dataloader,
                  eval_dataloader,
                  test_dataloader, 
                  args):
-        super(CoSeRecTrainer, self).__init__(
+        super(CoBRecTrainer, self).__init__(
             model,
             train_dataloader,
             eval_dataloader,
@@ -649,17 +649,17 @@ class CoSeRecTrainer(Trainer):
                       user num: {len(pred_list)}, average time per user: {inference_time/len(pred_list):.6f} seconds")
                 return self.get_full_sort_score(epoch, answer_list, pred_list, lengths=length_list)
             else:
-                return NotImplementedError("Sample evaluation is not implemented in CoSeRecTrainer, please set full_sort=True for evaluation.")
+                return NotImplementedError("Sample evaluation is not implemented in CoBRecTrainer, please set full_sort=True for evaluation.")
 
 
-class CoSeRecAdjustmentTrainer(CoSeRecTrainer):
+class CoBRecAdjustmentTrainer(CoBRecTrainer):
 
     def __init__(self, model,
                  train_dataloader,
                  eval_dataloader,
                  test_dataloader,
                  args):
-        super(CoSeRecAdjustmentTrainer, self).__init__(
+        super(CoBRecAdjustmentTrainer, self).__init__(
             model,
             train_dataloader,
             eval_dataloader,
