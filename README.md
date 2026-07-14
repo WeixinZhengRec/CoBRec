@@ -1,6 +1,6 @@
 # CoBRec
 
-Contrastive Self-supervised Sequential Recommendation with Robust Augmentation.
+Coarse-to-Fine Augmentation for Short-Video Sequential Recommendation via Watch-Duration Confidence
 
 ## Requirements
 
